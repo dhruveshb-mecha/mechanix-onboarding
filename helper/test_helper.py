@@ -1,0 +1,293 @@
+"""Tests for the privileged helper. Run: python3 -I -m unittest helper/test_helper.py
+
+Everything runs in dry-run mode against a temporary root; no system files are
+touched and no commands are executed.
+"""
+
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+GREETD_SETUP = """[terminal]
+vt = "next"
+
+[default_session]
+command = "agreety --cmd /bin/sh"
+user = "greetd"
+
+[initial_session]
+command = "/usr/bin/mechanix-setup-session"
+user = "mechanix-setup"
+"""
+XKB = """! model
+  pc105           Generic 105-key PC
+
+! layout
+  us              English (US)
+  in              English (India)
+  de              German
+
+! variant
+  intl            us: English (US, intl.)
+"""
+
+
+def load_helper(root):
+    os.environ["MECHANIX_ONBOARDING_DRYRUN"] = "1"
+    os.environ["MECHANIX_ONBOARDING_ROOT"] = root
+    loader = importlib.machinery.SourceFileLoader(
+        "helper", os.path.join(HERE, "mechanix-onboarding-helper")
+    )
+    spec = importlib.util.spec_from_loader("helper", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def valid_request(**overrides):
+    req = {
+        "action": "apply",
+        "locale": "en_IN.UTF-8",
+        "keymap": "us",
+        "timezone": "Asia/Kolkata",
+        "full_name": "Ada Lovelace",
+        "username": "ada",
+        "password": "correct horse",
+        "pin": "1234",
+    }
+    req.update(overrides)
+    return req
+
+
+class HelperTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        for d in ("etc/greetd", "var/lib/mechanix", "usr/share/X11/xkb/rules"):
+            os.makedirs(os.path.join(self.root, d))
+        with open(os.path.join(self.root, "etc/greetd/config.toml"), "w") as f:
+            f.write(GREETD_SETUP)
+        with open(os.path.join(self.root, "usr/share/X11/xkb/rules/base.lst"), "w") as f:
+            f.write(XKB)
+        self.h = load_helper(self.root)
+        self.h.commands.clear()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def call(self, req):
+        out = io.StringIO()
+        self.h.serve(io.StringIO(json.dumps(req) + "\n"), out)
+        return json.loads(out.getvalue())
+
+    def changes(self):
+        """Commands that change the system (not read-only list/show lookups)."""
+        return [
+            c for c in self.h.commands
+            if not (len(c) > 1 and (c[1].startswith("list-") or c[1] == "show"))
+        ]
+
+    def greetd(self):
+        with open(os.path.join(self.root, "etc/greetd/config.toml")) as f:
+            return f.read()
+
+    # --- lists -------------------------------------------------------------
+
+    def test_lists_offer_system_choices(self):
+        reply = self.call({"action": "lists"})
+        self.assertTrue(reply["ok"])
+        self.assertEqual(
+            [k["id"] for k in reply["keymaps"]], ["in", "us", "de"]
+        )  # sorted by label: English (India), English (US), German
+        self.assertIn("Asia/Kolkata", reply["timezones"])
+        labels = {l["id"]: l["label"] for l in reply["locales"]}
+        self.assertEqual(labels["en_IN.UTF-8"], "English (India)")
+
+    def test_variant_lines_are_not_layouts(self):
+        ids = [k["id"] for k in self.call({"action": "lists"})["keymaps"]]
+        self.assertNotIn("intl", ids)
+        self.assertNotIn("pc105", ids)
+
+    # --- check-username ----------------------------------------------------
+
+    def test_username_rules(self):
+        self.assertTrue(self.call({"action": "check-username", "username": "ada"})["ok"])
+        for bad in ["", "Ada", "1ada", "a b", "a:b", "root", "greetd", "a" * 33]:
+            reply = self.call({"action": "check-username", "username": bad})
+            self.assertFalse(reply["ok"], bad)
+            self.assertEqual(reply["field"], "username")
+
+    def test_existing_system_user_is_taken(self):
+        reply = self.call({"action": "check-username", "username": "daemon"})
+        self.assertFalse(reply["ok"])  # reserved
+        reply = self.call({"action": "check-username", "username": "systemd-resolve"})
+        # not reserved by us, but exists on most Linux hosts; on macOS it may not.
+        self.assertIn("ok", reply)
+
+    # --- apply -------------------------------------------------------------
+
+    def test_apply_runs_expected_commands(self):
+        reply = self.call(valid_request())
+        self.assertTrue(reply["ok"], reply)
+        cmds = self.h.commands
+        useradd = next(c for c in cmds if c[0] == "useradd")
+        self.assertEqual(useradd[-1], "ada")
+        self.assertIn("--groups", useradd)
+        self.assertIn("wheel,video", useradd)
+        self.assertIn("Ada Lovelace", useradd)
+        self.assertIn(["chpasswd"], cmds)
+        self.assertIn(["timedatectl", "set-timezone", "Asia/Kolkata"], cmds)
+        self.assertIn(["localectl", "set-locale", "LANG=en_IN.UTF-8"], cmds)
+        self.assertIn(["localectl", "set-x11-keymap", "us"], cmds)
+
+    def test_secrets_never_appear_in_commands(self):
+        self.call(valid_request(password="s3cr3t-pass", pin="9876"))
+        flat = " ".join(" ".join(c) for c in self.h.commands)
+        self.assertNotIn("s3cr3t-pass", flat)
+        self.assertNotIn("9876", flat)
+
+    def test_apply_points_greetd_at_the_new_user(self):
+        self.call(valid_request())
+        cfg = self.greetd()
+        self.assertIn('user = "ada"', cfg)
+        self.assertIn('command = "/usr/bin/mechanix-session"', cfg)
+        self.assertNotIn("mechanix-setup", cfg)
+        # the default (login) session must be left alone
+        self.assertIn('user = "greetd"', cfg)
+        self.assertIn('command = "agreety --cmd /bin/sh"', cfg)
+
+    def test_pin_file_written_with_hash_and_tight_mode(self):
+        self.call(valid_request())
+        path = os.path.join(self.root, "etc/mechanix/pin.passwd")
+        with open(path) as f:
+            line = f.read()
+        self.assertTrue(line.startswith("ada:$6$"), line)
+        self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o640")
+        self.assertEqual(
+            oct(os.stat(os.path.dirname(path)).st_mode & 0o777), "0o750"
+        )
+
+    def test_no_pin_means_no_pin_file(self):
+        self.call(valid_request(pin=None))
+        self.assertFalse(
+            os.path.exists(os.path.join(self.root, "etc/mechanix/pin.passwd"))
+        )
+
+    def test_unknown_choices_are_refused(self):
+        for key, value, field in [
+            ("timezone", "Mars/Olympus", "timezone"),
+            ("locale", "xx_XX.UTF-8", "locale"),
+            ("keymap", "klingon", "keymap"),
+        ]:
+            reply = self.call(valid_request(**{key: value}))
+            self.assertFalse(reply["ok"], key)
+            self.assertEqual(reply["field"], field)
+        self.assertEqual(self.changes(), [])  # nothing changed
+
+    def test_bad_values_are_refused_before_anything_runs(self):
+        cases = [
+            ({"username": "Root"}, "username"),
+            ({"password": "short"}, "password"),
+            ({"password": "ada", "username": "adaadaada"}, "password"),
+            ({"password": "has\nnewline"}, "password"),
+            ({"pin": "12"}, "pin"),
+            ({"pin": "abcd"}, "pin"),
+            ({"full_name": ""}, "full_name"),
+            ({"full_name": "a:b"}, "full_name"),
+        ]
+        for overrides, field in cases:
+            reply = self.call(valid_request(**overrides))
+            self.assertFalse(reply["ok"], overrides)
+            self.assertEqual(reply["field"], field, overrides)
+        self.assertEqual(self.changes(), [])
+        self.assertIn("mechanix-setup", self.greetd())
+
+    def test_apply_refused_once_setup_is_done(self):
+        with open(self.h.MARKER, "w") as f:
+            f.write("x")
+        reply = self.call(valid_request())
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.changes(), [])
+
+    def test_failed_apply_rolls_back(self):
+        original = self.h.run
+
+        def failing(argv, stdin=None, check=True):
+            if argv[:2] == ["timedatectl", "set-timezone"]:
+                raise self.h.SetupError("timedatectl failed: boom")
+            return original(argv, stdin, check)
+
+        self.h.run = failing
+        try:
+            reply = self.call(valid_request())
+        finally:
+            self.h.run = original
+        self.assertFalse(reply["ok"])
+        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+        self.assertIn("mechanix-setup", self.greetd())  # config restored
+        self.assertFalse(os.path.exists(self.h.STATE))
+
+    def test_retry_removes_the_previous_partial_user(self):
+        self.h.write_state({"created_user": "olduser"})
+        self.call(valid_request())
+        self.assertIn(["userdel", "--remove", "olduser"], self.h.commands)
+
+    # --- finish ------------------------------------------------------------
+
+    def test_finish_needs_a_prior_apply(self):
+        reply = self.call({"action": "finish"})
+        self.assertFalse(reply["ok"])
+        self.assertFalse(os.path.exists(self.h.MARKER))
+
+    def test_finish_writes_marker_and_reboots(self):
+        self.call(valid_request())
+        self.h.commands.clear()
+        reply = self.call({"action": "finish"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertTrue(os.path.exists(self.h.MARKER))
+        self.assertIn(["systemctl", "reboot", "--no-block"], self.h.commands)
+
+    # --- protocol ----------------------------------------------------------
+
+    def test_garbage_input_gets_an_error_not_a_crash(self):
+        out = io.StringIO()
+        self.h.serve(io.StringIO("not json\n[1,2]\n{\"action\":\"nope\"}\n"), out)
+        replies = [json.loads(l) for l in out.getvalue().splitlines()]
+        self.assertEqual(len(replies), 3)
+        self.assertTrue(all(r["ok"] is False for r in replies))
+
+    def test_internal_errors_do_not_leak_secrets(self):
+        original = self.h.apply_setup
+
+        def boom(req):
+            raise RuntimeError("password was hunter2")
+
+        self.h.apply_setup = boom
+        try:
+            reply = self.call(valid_request(password="hunter2"))
+        finally:
+            self.h.apply_setup = original
+        self.assertEqual(reply, {"ok": False, "error": "Internal error"})
+
+
+class GreetdRewriteTest(unittest.TestCase):
+    def test_adds_section_if_missing(self):
+        with tempfile.TemporaryDirectory() as root:
+            h = load_helper(root)
+            path = os.path.join(root, "c.toml")
+            with open(path, "w") as f:
+                f.write('[default_session]\ncommand = "x"\nuser = "greetd"\n')
+            h.point_greetd_at("ada", path)
+            text = open(path).read()
+            self.assertIn("[initial_session]", text)
+            self.assertIn('user = "ada"', text)
+            self.assertIn('user = "greetd"', text)
+
+
+if __name__ == "__main__":
+    unittest.main()

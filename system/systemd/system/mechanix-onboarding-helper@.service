@@ -1,0 +1,16 @@
+[Unit]
+Description=Mechanix first-boot setup helper
+ConditionPathExists=!/var/lib/mechanix/setup-done
+
+[Service]
+# One instance per connection (Accept=yes). Runs as root: it creates the
+# account and applies system settings, validating everything it is sent.
+ExecStart=/usr/libexec/mechanix-onboarding-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes

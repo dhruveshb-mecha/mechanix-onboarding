@@ -1,0 +1,161 @@
+name: Build Onboarding aarch64
+
+# Builds the mechanix-onboarding RPM for Fedora (aarch64) and publishes it as a
+# GitHub release asset. It is NOT uploaded to the Mecha package server: image
+# builds (mecha-make) fetch it straight from the release for now.
+#
+#   push to canary   -> pre-release  canary-<run number>
+#   push of v* tag   -> release      <tag>
+#   manual run       -> artifact only (no release)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - canary
+    paths:
+      - ".github/workflows/build-app-aarch64.yml"
+      - "packaging/**"
+      - "helper/**"
+      - "system/**"
+      - "pubspec.yaml"
+      - "lib/**"
+      - "test/**"
+      - "elinux/**"
+    tags:
+      - "v*"
+
+env:
+  FLUTTER_ELINUX_VERSION: "3.47.1"
+  NFPM_VERSION: "2.47.0"
+  # Mecha's flutter-elinux engine artifacts, same as the other Mechanix apps.
+  # Optional here: without it the stock flutter-elinux artifacts are used.
+  ELINUX_ENGINE_BASE_URL: ${{ vars.CI_ELINUX_ENGINE_BASE_URL }}
+
+permissions:
+  contents: read
+
+jobs:
+  rpm:
+    name: rpm (fc${{ matrix.fedora }})
+    runs-on: ubuntu-24.04-arm
+    container: registry.fedoraproject.org/fedora:${{ matrix.fedora }}
+    strategy:
+      fail-fast: false
+      matrix:
+        fedora: [45]
+
+    env:
+      # <run number>.fc45 : increases with every run, so a newer build always
+      # upgrades an older one.
+      RPM_RELEASE: ${{ github.run_number }}.fc${{ matrix.fedora }}
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf -y install git tar unzip xz curl jq which findutils python3 file \
+            clang cmake ninja-build pkgconf-pkg-config gcc-c++ \
+            wayland-devel libxkbcommon-devel mesa-libEGL-devel mesa-libGLES-devel \
+            gstreamer1-devel gstreamer1-plugins-base-devel
+
+      - name: Install nfpm
+        run: |
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" \
+            | tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Setup | Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Flutter eLinux Toolchain
+        run: |
+          git config --global --add safe.directory '*'
+          git clone --branch "$FLUTTER_ELINUX_VERSION" --depth 1 https://github.com/flutter-elinux/flutter-elinux.git /opt/flutter-elinux
+          test -x /opt/flutter-elinux/bin/flutter-elinux
+          echo "/opt/flutter-elinux/bin" >> "$GITHUB_PATH"
+
+      - name: Test helper
+        run: python3 -I helper/test_helper.py
+
+      - name: Analyze and test app
+        run: |
+          [ -n "${ELINUX_ENGINE_BASE_URL:-}" ] || unset ELINUX_ENGINE_BASE_URL
+          flutter-elinux pub get
+          flutter-elinux analyze
+          flutter-elinux test
+
+      - name: Build app
+        run: |
+          if [ -n "${ELINUX_ENGINE_BASE_URL:-}" ]; then
+            echo "[INFO] flutter-elinux engine artifacts from $ELINUX_ENGINE_BASE_URL"
+          else
+            echo "::warning::CI_ELINUX_ENGINE_BASE_URL is not set; using the stock flutter-elinux engine artifacts"
+            unset ELINUX_ENGINE_BASE_URL
+          fi
+          flutter-elinux build elinux --release
+          mkdir -p stage
+          cp -a build/elinux/arm64/release/bundle stage/bundle
+
+      - name: Package RPM
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -oP '^version:\s*\K[^+\s]+' pubspec.yaml)"
+          mkdir -p dist
+          PKG_ARCH=arm64 PKG_VERSION="$VERSION" PKG_RELEASE="$RPM_RELEASE" \
+            nfpm package --packager rpm --config packaging/nfpm/nfpm.yaml --target ./dist/
+
+          RPM_FILE="./dist/mechanix-onboarding-${VERSION}-${RPM_RELEASE}.aarch64.rpm"
+          [ -f "$RPM_FILE" ] || { echo "[ERROR] expected package not built: $RPM_FILE"; ls -la ./dist; exit 1; }
+          SIZE_MB=$(( $(stat -c%s "$RPM_FILE") / 1048576 ))
+          [ "$SIZE_MB" -ge 1 ] || { echo "[ERROR] $RPM_FILE too small: ${SIZE_MB} MB"; exit 1; }
+          echo "[INFO] built $(basename "$RPM_FILE") (${SIZE_MB} MB)"
+          rpm -qpl "$RPM_FILE" | head -40
+
+      - name: Upload Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mechanix-onboarding-rpm-fc${{ matrix.fedora }}
+          path: ./dist/*.rpm
+          if-no-files-found: warn
+
+  release:
+    name: GitHub release
+    needs: rpm
+    # Pushes only: a manual run just leaves the artifact.
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download RPMs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mechanix-onboarding-rpm-fc*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ls -l dist
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then
+            TAG="${GITHUB_REF_NAME}"
+            FLAGS=""
+          else
+            TAG="canary-${GITHUB_RUN_NUMBER}"
+            FLAGS="--prerelease"
+          fi
+          gh release create "$TAG" dist/*.rpm \
+            --target "${GITHUB_SHA}" \
+            --title "$TAG" \
+            --notes "mechanix-onboarding RPM(s) built from ${GITHUB_SHA}. Install with dnf, or reference the asset URL from the image build." \
+            $FLAGS
+          echo "## Release \`$TAG\`" >> "$GITHUB_STEP_SUMMARY"
+          for f in dist/*.rpm; do
+            echo "- https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/$(basename "$f")" >> "$GITHUB_STEP_SUMMARY"
+          done

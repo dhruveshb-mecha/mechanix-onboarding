@@ -1,0 +1,18 @@
+[Unit]
+Description=Mechanix first-boot setup helper socket
+Documentation=https://github.com/mecha-org/mechanix-onboarding
+# Exists only until setup has been completed.
+ConditionPathExists=!/var/lib/mechanix/setup-done
+
+[Socket]
+ListenStream=/run/mechanix-onboarding/helper.sock
+# Only the setup UI's account may talk to the root helper behind this socket.
+SocketUser=mechanix-setup
+SocketGroup=mechanix-setup
+SocketMode=0600
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

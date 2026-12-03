@@ -1,0 +1,31 @@
+# Build toolchain for mechanix-onboarding: same stack as the other Mechanix
+# Flutter apps' CI (flutter-elinux on Fedora, aarch64) so the output matches
+# the mechanix-flutter-engine shipped in the image.
+FROM registry.fedoraproject.org/fedora:45
+
+ARG FLUTTER_ELINUX_VERSION=3.47.1
+ARG NFPM_VERSION=2.47.0
+
+RUN dnf -y install git tar unzip xz curl jq which findutils python3 file \
+        clang cmake ninja-build pkgconf-pkg-config gcc-c++ \
+        wayland-devel libxkbcommon-devel mesa-libEGL-devel mesa-libGLES-devel \
+        gstreamer1-devel gstreamer1-plugins-base-devel \
+    && dnf clean all
+
+RUN curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_arm64.tar.gz" \
+        | tar -xz -C /usr/local/bin nfpm \
+    && git config --global --add safe.directory '*' \
+    && git clone --branch "${FLUTTER_ELINUX_VERSION}" --depth 1 \
+        https://github.com/flutter-elinux/flutter-elinux.git /opt/flutter-elinux
+
+ENV PATH="/opt/flutter-elinux/bin:${PATH}"
+
+# Warm the toolchain (Dart SDK, engine artifacts, fonts) into the image with a
+# throwaway app, so builds don't re-download about a gigabyte every run.
+RUN flutter-elinux create --platforms=elinux --project-name warmup /tmp/warmup \
+    && cd /tmp/warmup && flutter-elinux pub get \
+    && flutter-elinux build elinux --release \
+    && flutter-elinux build elinux --debug \
+    && rm -rf /tmp/warmup
+
+WORKDIR /work

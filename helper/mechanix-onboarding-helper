@@ -1,0 +1,435 @@
+#!/usr/bin/python3
+"""Privileged half of Mechanix first-boot setup.
+
+Runs as root, one instance per connection, started by
+mechanix-onboarding-helper.socket. That socket belongs to the unprivileged
+`mechanix-setup` user (mode 0600) and only exists while setup is not done, so
+this is the only thing the setup UI can ask for: it never runs as root itself.
+
+Protocol: one JSON object per line in, one JSON object per line out.
+
+  {"action": "lists"}
+  {"action": "check-username", "username": "ada"}
+  {"action": "apply", "locale": ..., "keymap": ..., "timezone": ...,
+   "full_name": ..., "username": ..., "password": ..., "pin": "1234"}
+  {"action": "finish"}
+
+Every reply is {"ok": true, ...} or {"ok": false, "error": "...", "field": ...}.
+
+The UI is not trusted: every value is validated again here, and locale,
+keymap and time zone must be members of what `lists` reports.
+
+Testing: MECHANIX_ONBOARDING_DRYRUN=1 logs the commands instead of running
+them, and MECHANIX_ONBOARDING_ROOT=<dir> redirects the files this writes.
+"""
+
+import grp
+import json
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+DRYRUN = os.environ.get("MECHANIX_ONBOARDING_DRYRUN") == "1"
+ROOT = os.environ.get("MECHANIX_ONBOARDING_ROOT", "")
+
+MARKER = ROOT + "/var/lib/mechanix/setup-done"
+STATE = ROOT + "/var/lib/mechanix/setup-state.json"
+PIN_DIR = ROOT + "/etc/mechanix"
+PIN_FILE = PIN_DIR + "/pin.passwd"
+GREETD_CONFIG = ROOT + "/etc/greetd/config.toml"
+XKB_RULES = ROOT + "/usr/share/X11/xkb/rules/base.lst"
+
+# What the real session runs once an account exists. Must match the command in
+# mecha-make's greetd config.
+SESSION_COMMAND = "/usr/bin/mechanix-session"
+
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+PIN_RE = re.compile(r"^[0-9]{4}$")
+MIN_PASSWORD = 6
+RESERVED = {
+    "root", "greetd", "mechanix-setup", "nobody", "daemon", "bin", "sys",
+    "sshd", "admin", "wheel",
+}
+# New users get these (when the group exists): `wheel` makes the first account
+# an administrator, since root is locked; `video` is what the old postinst
+# gave `mecha` for display/camera access.
+USER_GROUPS = ("wheel", "video")
+
+
+class SetupError(Exception):
+    def __init__(self, message, field=None):
+        super().__init__(message)
+        self.message = message
+        self.field = field
+
+
+# --- running things ----------------------------------------------------------
+
+commands = []  # what DRYRUN "ran", for the tests
+
+
+def run(argv, stdin=None, check=True):
+    """Run a command. Secrets go in via `stdin`, never argv."""
+    if DRYRUN:
+        commands.append(list(argv))
+        print("dryrun:", " ".join(argv), file=sys.stderr)
+        return ""
+    result = subprocess.run(
+        argv, input=stdin, capture_output=True, text=True, check=False
+    )
+    if check and result.returncode != 0:
+        raise SetupError(
+            "%s failed: %s" % (argv[0], (result.stderr or "").strip()[:200])
+        )
+    return result.stdout
+
+
+# --- system lists ------------------------------------------------------------
+
+_LANG = {
+    "en": "English", "hi": "Hindi", "gu": "Gujarati", "mr": "Marathi",
+    "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "kn": "Kannada",
+    "ml": "Malayalam", "pa": "Punjabi", "ur": "Urdu", "de": "German",
+    "fr": "French", "es": "Spanish", "it": "Italian", "pt": "Portuguese",
+    "nl": "Dutch", "sv": "Swedish", "pl": "Polish", "ru": "Russian",
+    "uk": "Ukrainian", "tr": "Turkish", "ar": "Arabic", "he": "Hebrew",
+    "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "id": "Indonesian",
+    "vi": "Vietnamese", "th": "Thai", "cs": "Czech", "fi": "Finnish",
+    "da": "Danish", "nb": "Norwegian", "el": "Greek", "hu": "Hungarian",
+    "ro": "Romanian",
+}
+_TERRITORY = {
+    "US": "United States", "GB": "United Kingdom", "IN": "India",
+    "AU": "Australia", "CA": "Canada", "DE": "Germany", "FR": "France",
+    "ES": "Spain", "MX": "Mexico", "IT": "Italy", "PT": "Portugal",
+    "BR": "Brazil", "NL": "Netherlands", "SE": "Sweden", "PL": "Poland",
+    "RU": "Russia", "UA": "Ukraine", "TR": "Turkey", "SA": "Saudi Arabia",
+    "EG": "Egypt", "IL": "Israel", "JP": "Japan", "KR": "Korea",
+    "CN": "China", "TW": "Taiwan", "ID": "Indonesia", "VN": "Vietnam",
+    "TH": "Thailand", "CZ": "Czechia", "FI": "Finland", "DK": "Denmark",
+    "NO": "Norway", "GR": "Greece", "HU": "Hungary", "RO": "Romania",
+    "IE": "Ireland", "NZ": "New Zealand", "ZA": "South Africa",
+    "PK": "Pakistan", "BD": "Bangladesh", "SG": "Singapore", "CH": "Switzerland",
+    "AT": "Austria", "BE": "Belgium",
+}
+
+
+def locale_label(locale_id):
+    m = re.match(r"^([a-z]{2,3})(?:_([A-Z]{2}))?", locale_id)
+    if not m:
+        return locale_id
+    lang = _LANG.get(m.group(1), m.group(1))
+    terr = _TERRITORY.get(m.group(2) or "", m.group(2))
+    return "%s (%s)" % (lang, terr) if terr else lang
+
+
+def list_locales():
+    ids = [
+        line.strip()
+        for line in run(["localectl", "list-locales"], check=False).splitlines()
+        if line.strip() and not line.startswith("C.") and line.strip() != "C"
+    ]
+    if not ids and DRYRUN:
+        ids = ["en_IN.UTF-8", "en_US.UTF-8"]
+    if not ids:
+        ids = ["C.UTF-8"]  # nothing generated yet: keep the system's own
+    return [{"id": i, "label": locale_label(i)} for i in sorted(ids)]
+
+
+def list_keymaps():
+    """XKB layouts with their descriptions (the compositor speaks XKB)."""
+    layouts = []
+    try:
+        section = False
+        with open(XKB_RULES, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("!"):
+                    section = line.strip() == "! layout"
+                    continue
+                if section and line.strip():
+                    code, _, name = line.strip().partition(" ")
+                    layouts.append({"id": code, "label": name.strip() or code})
+    except OSError:
+        pass
+    if not layouts:
+        layouts = [{"id": "us", "label": "English (US)"}]
+    return sorted(layouts, key=lambda k: k["label"].lower())
+
+
+def list_timezones():
+    zones = [
+        z.strip()
+        for z in run(["timedatectl", "list-timezones"], check=False).splitlines()
+        if z.strip()
+    ]
+    if not zones and DRYRUN:
+        zones = ["Asia/Kolkata", "UTC", "Europe/Berlin"]
+    return zones
+
+
+def current_settings(zones):
+    locale = "C.UTF-8"
+    try:
+        with open(ROOT + "/etc/locale.conf", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("LANG="):
+                    locale = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    keymap = "us"
+    try:
+        with open(ROOT + "/etc/vconsole.conf", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("XKBLAYOUT="):
+                    keymap = line.split("=", 1)[1].strip().strip('"') or keymap
+    except OSError:
+        pass
+    tz = run(["timedatectl", "show", "-p", "Timezone", "--value"], check=False).strip()
+    if tz not in zones:
+        tz = "UTC" if "UTC" in zones else (zones[0] if zones else "UTC")
+    return {"locale": locale, "keymap": keymap, "timezone": tz}
+
+
+# --- validation ------------------------------------------------------------
+
+def username_taken(name):
+    for lookup in (pwd.getpwnam, grp.getgrnam):
+        try:
+            lookup(name)
+            return True
+        except KeyError:
+            pass
+    return False
+
+
+def check_username(name):
+    if not isinstance(name, str) or not USERNAME_RE.match(name):
+        raise SetupError(
+            'Use lowercase letters, digits, "-" or "_", starting with a letter',
+            "username",
+        )
+    if name in RESERVED:
+        raise SetupError("That username is reserved", "username")
+    if username_taken(name):
+        raise SetupError("That username is already in use", "username")
+
+
+def validate(req):
+    full_name = req.get("full_name")
+    if (
+        not isinstance(full_name, str)
+        or not full_name.strip()
+        or len(full_name) > 100
+        or any(c in full_name for c in ":\n\r\0")
+    ):
+        raise SetupError("Enter your name", "full_name")
+    check_username(req.get("username"))
+    password = req.get("password")
+    if not isinstance(password, str) or len(password) < MIN_PASSWORD:
+        raise SetupError("Use at least %d characters" % MIN_PASSWORD, "password")
+    if any(c in password for c in "\n\r\0"):
+        raise SetupError("That password can’t be used", "password")
+    if password == req["username"]:
+        raise SetupError("The password can’t be the same as the username", "password")
+    pin = req.get("pin")
+    if pin is not None and not (isinstance(pin, str) and PIN_RE.match(pin)):
+        raise SetupError("The PIN is exactly four digits", "pin")
+
+    zones = list_timezones()
+    if req.get("timezone") not in zones:
+        raise SetupError("Unknown time zone", "timezone")
+    if req.get("locale") not in {l["id"] for l in list_locales()}:
+        raise SetupError("Unknown language", "locale")
+    if req.get("keymap") not in {k["id"] for k in list_keymaps()}:
+        raise SetupError("Unknown keyboard layout", "keymap")
+
+
+# --- applying -----------------------------------------------------------------
+
+def read_state():
+    try:
+        with open(STATE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_state(state):
+    os.makedirs(os.path.dirname(STATE), mode=0o755, exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE)
+
+
+def remove_user(name):
+    """Undo a user this helper created (on retry or on a failed apply)."""
+    run(["userdel", "--remove", name], check=False)
+    try:
+        os.remove(PIN_FILE)
+    except OSError:
+        pass
+
+
+def hash_pin(pin):
+    if DRYRUN:
+        return "$6$dryrun$" + "x" * 86
+    return run(["openssl", "passwd", "-6", "-stdin"], stdin=pin + "\n").strip()
+
+
+def write_pin(username, pin):
+    os.makedirs(PIN_DIR, mode=0o750, exist_ok=True)
+    fd = os.open(PIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("%s:%s\n" % (username, hash_pin(pin)))
+    if not DRYRUN:
+        for path in (PIN_DIR, PIN_FILE):
+            os.chown(path, 0, grp.getgrnam(username).gr_gid)
+
+
+def point_greetd_at(username, config_path=None):
+    """Rewrite [initial_session] so the next boot auto-starts the real session
+    as the new user instead of the setup session."""
+    path = config_path or GREETD_CONFIG
+    with open(path, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    out, section, seen = [], None, set()
+    for line in lines:
+        header = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+        if header:
+            section = header.group(1)
+        elif section == "initial_session":
+            key = re.match(r"^\s*(user|command)\s*=", line)
+            if key:
+                seen.add(key.group(1))
+                value = username if key.group(1) == "user" else SESSION_COMMAND
+                line = '%s = "%s"' % (key.group(1), value)
+        out.append(line)
+    if section != "initial_session" and not seen:
+        out += ["", "[initial_session]"]
+    for key, value in (("command", SESSION_COMMAND), ("user", username)):
+        if key not in seen:
+            out.append('%s = "%s"' % (key, value))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\n".join(out) + "\n")
+    os.replace(tmp, path)
+
+
+def apply_setup(req):
+    if os.path.exists(MARKER):
+        raise SetupError("Setup has already been completed")
+    validate(req)
+    username = req["username"]
+
+    # A previous attempt that created a user but never finished: start clean.
+    previous = read_state().get("created_user")
+    if previous:
+        remove_user(previous)
+
+    with open(GREETD_CONFIG, encoding="utf-8") as f:
+        greetd_backup = f.read()
+    created = False
+    try:
+        groups = [g for g in USER_GROUPS if _group_exists(g)]
+        useradd = [
+            "useradd", "--create-home", "--shell", "/bin/bash",
+            "--comment", req["full_name"].strip(),
+        ]
+        if groups:
+            useradd += ["--groups", ",".join(groups)]
+        run(useradd + [username])
+        created = True
+        write_state({"created_user": username})
+        run(["chpasswd"], stdin="%s:%s\n" % (username, req["password"]))
+        if req.get("pin"):
+            write_pin(username, req["pin"])
+
+        run(["timedatectl", "set-timezone", req["timezone"]])
+        run(["localectl", "set-locale", "LANG=" + req["locale"]])
+        run(["localectl", "set-x11-keymap", req["keymap"]])
+        point_greetd_at(username)
+    except Exception:
+        if created:
+            remove_user(username)
+        with open(GREETD_CONFIG, "w", encoding="utf-8") as f:
+            f.write(greetd_backup)
+        try:
+            os.remove(STATE)
+        except OSError:
+            pass
+        raise
+
+
+def _group_exists(name):
+    if DRYRUN:
+        return True
+    try:
+        grp.getgrnam(name)
+        return True
+    except KeyError:
+        return False
+
+
+def finish_setup():
+    state = read_state()
+    if not state.get("created_user"):
+        raise SetupError("Nothing has been set up yet")
+    os.makedirs(os.path.dirname(MARKER), mode=0o755, exist_ok=True)
+    with open(MARKER, "w", encoding="utf-8") as f:
+        f.write("created_user=%s\n" % state["created_user"])
+    # Restart into the new account. Non-blocking, so the UI still gets its reply.
+    run(["systemctl", "reboot", "--no-block"])
+
+
+# --- protocol -----------------------------------------------------------------
+
+def handle(req):
+    action = req.get("action")
+    if action == "lists":
+        zones = list_timezones()
+        return {
+            "locales": list_locales(),
+            "keymaps": list_keymaps(),
+            "timezones": zones,
+            "current": current_settings(zones),
+        }
+    if action == "check-username":
+        check_username(req.get("username"))
+        return {}
+    if action == "apply":
+        apply_setup(req)
+        return {}
+    if action == "finish":
+        finish_setup()
+        return {}
+    raise SetupError("Unknown request")
+
+
+def serve(stdin=None, stdout=None):
+    stdin = stdin or sys.stdin
+    stdout = stdout or sys.stdout
+    for line in stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise SetupError("Unknown request")
+            reply = {"ok": True, **handle(req)}
+        except SetupError as e:
+            reply = {"ok": False, "error": e.message}
+            if e.field:
+                reply["field"] = e.field
+        except Exception as e:  # never leak details (or the password) to the UI
+            print("internal error: %r" % type(e).__name__, file=sys.stderr)
+            reply = {"ok": False, "error": "Internal error"}
+        stdout.write(json.dumps(reply) + "\n")
+        stdout.flush()
+
+
+if __name__ == "__main__":
+    serve()

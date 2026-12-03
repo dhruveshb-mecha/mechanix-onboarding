@@ -1,0 +1,67 @@
+name: mechanix-onboarding
+arch: "${PKG_ARCH}"
+platform: linux
+version: "${PKG_VERSION}"
+release: "${PKG_RELEASE}"
+section: utils
+priority: optional
+maintainer: "Mecha <support@mecha.so>"
+description: First-boot setup (language, keyboard, time zone, account) for Mechanix OS
+homepage: https://github.com/mecha-org/mechanix-onboarding
+license: BSD
+
+overrides:
+  rpm:
+    depends:
+      - mechanix-flutter-engine = 3.47.1
+      - mechanix-compositor
+      - python3
+      - systemd
+      - greetd
+      - shadow-utils
+      - openssl
+
+contents:
+  # UI (Flutter bundle)
+  - src: ./stage/bundle/mechanix_onboarding
+    dst: /usr/share/mechanix/mechanix-onboarding/mechanix_onboarding
+    file_info:
+      mode: 0755
+  - src: ./stage/bundle/lib/libapp.so
+    dst: /usr/share/mechanix/mechanix-onboarding/lib/libapp.so
+  - src: ./stage/bundle/data
+    dst: /usr/share/mechanix/mechanix-onboarding/data
+  - src: ./packaging/nfpm/scripts/launcher.sh
+    dst: /usr/bin/mechanix_onboarding
+    file_info:
+      mode: 0755
+
+  # Setup session started by greetd while no account exists
+  - src: ./system/bin/mechanix-setup-session
+    dst: /usr/bin/mechanix-setup-session
+    file_info:
+      mode: 0755
+  - src: ./system/systemd/user/mechanix-onboarding.service
+    dst: /usr/lib/systemd/user/mechanix-onboarding.service
+
+  # Privileged helper, reachable only by the setup account
+  - src: ./helper/mechanix-onboarding-helper
+    dst: /usr/libexec/mechanix-onboarding-helper
+    file_info:
+      mode: 0755
+  - src: ./system/systemd/system/mechanix-onboarding-helper.socket
+    dst: /usr/lib/systemd/system/mechanix-onboarding-helper.socket
+  - src: ./system/systemd/system/mechanix-onboarding-helper@.service
+    dst: /usr/lib/systemd/system/mechanix-onboarding-helper@.service
+  - src: ./system/presets/85-mechanix-onboarding.preset
+    dst: /usr/lib/systemd/system-preset/85-mechanix-onboarding.preset
+
+  # The setup account and its state directories
+  - src: ./system/sysusers.d/mechanix-onboarding.conf
+    dst: /usr/lib/sysusers.d/mechanix-onboarding.conf
+  - src: ./system/tmpfiles.d/mechanix-onboarding.conf
+    dst: /usr/lib/tmpfiles.d/mechanix-onboarding.conf
+
+scripts:
+  postinstall: ./packaging/nfpm/scripts/postinstall.sh
+  postremove: ./packaging/nfpm/scripts/postremove.sh
