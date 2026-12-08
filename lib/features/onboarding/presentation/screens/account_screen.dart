@@ -98,9 +98,8 @@ class _AccountScreenState extends State<AccountScreen> {
                   obscure: true,
                   onChanged: cubit.setPassword,
                   onSubmitted: (_) => _confirmFocus.requestFocus(),
-                  error: state.password.isNotEmpty
-                      ? cubit.passwordProblem
-                      : null,
+                  error: state.passwordError ??
+                      (state.password.isNotEmpty ? cubit.passwordProblem : null),
                 ),
                 LabeledField(
                   label: 'Confirm password',

@@ -110,7 +110,9 @@ class OnboardingCubit extends Cubit<OnboardingState> {
     );
   }
 
-  void setPassword(String value) => emit(state.copyWith(password: value));
+  void setPassword(String value) => emit(
+    state.copyWith(password: value, passwordError: () => null),
+  );
   void setPasswordConfirmation(String value) =>
       emit(state.copyWith(passwordConfirmation: value));
   void setPin(String value) => emit(state.copyWith(pin: value));
@@ -175,6 +177,21 @@ class OnboardingCubit extends Cubit<OnboardingState> {
           emit(
             state.copyWith(
               usernameError: () => 'Could not check the username ($e)',
+            ),
+          );
+          return;
+        }
+        // The system's password checker decides the strength. Checked here,
+        // on the account page, so a weak password is reported before the PIN.
+        try {
+          await _backend.checkPassword(state.username, state.password);
+        } on SetupException catch (e) {
+          emit(state.copyWith(passwordError: () => e.message));
+          return;
+        } catch (e) {
+          emit(
+            state.copyWith(
+              passwordError: () => 'Could not check the password ($e)',
             ),
           );
           return;

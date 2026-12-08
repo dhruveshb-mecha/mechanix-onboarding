@@ -10,6 +10,7 @@ Protocol: one JSON object per line in, one JSON object per line out.
 
   {"action": "lists"}
   {"action": "check-username", "username": "ada"}
+  {"action": "check-password", "username": "ada", "password": "..."}
   {"action": "reserve", "username": "ada"}   before AccountsService creates it
   {"action": "discard"}                      if creating it failed
   {"action": "apply", "locale": ..., "keymap": ..., "timezone": ...,
@@ -57,7 +58,10 @@ SESSION_COMMAND = "/usr/bin/mechanix-session"
 
 USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 PIN_RE = re.compile(r"^[0-9]{4}$")
-MIN_PASSWORD = 6
+# Password strength is libpwquality's, the same library Fedora's setup uses
+# (`pwscore`, configured in /etc/security/pwquality.conf).
+PWSCORE = "/usr/bin/pwscore"
+ISO_DIR = ROOT + "/usr/share/iso-codes/json"
 RESERVED = {
     "root", "greetd", "mechanix-setup", "nobody", "daemon", "bin", "sys",
     "sshd", "admin", "wheel",
@@ -98,40 +102,31 @@ def run(argv, stdin=None, check=True):
 
 # --- system lists ------------------------------------------------------------
 
-_LANG = {
-    "en": "English", "hi": "Hindi", "gu": "Gujarati", "mr": "Marathi",
-    "bn": "Bengali", "ta": "Tamil", "te": "Telugu", "kn": "Kannada",
-    "ml": "Malayalam", "pa": "Punjabi", "ur": "Urdu", "de": "German",
-    "fr": "French", "es": "Spanish", "it": "Italian", "pt": "Portuguese",
-    "nl": "Dutch", "sv": "Swedish", "pl": "Polish", "ru": "Russian",
-    "uk": "Ukrainian", "tr": "Turkish", "ar": "Arabic", "he": "Hebrew",
-    "ja": "Japanese", "ko": "Korean", "zh": "Chinese", "id": "Indonesian",
-    "vi": "Vietnamese", "th": "Thai", "cs": "Czech", "fi": "Finnish",
-    "da": "Danish", "nb": "Norwegian", "el": "Greek", "hu": "Hungarian",
-    "ro": "Romanian",
-}
-_TERRITORY = {
-    "US": "United States", "GB": "United Kingdom", "IN": "India",
-    "AU": "Australia", "CA": "Canada", "DE": "Germany", "FR": "France",
-    "ES": "Spain", "MX": "Mexico", "IT": "Italy", "PT": "Portugal",
-    "BR": "Brazil", "NL": "Netherlands", "SE": "Sweden", "PL": "Poland",
-    "RU": "Russia", "UA": "Ukraine", "TR": "Turkey", "SA": "Saudi Arabia",
-    "EG": "Egypt", "IL": "Israel", "JP": "Japan", "KR": "Korea",
-    "CN": "China", "TW": "Taiwan", "ID": "Indonesia", "VN": "Vietnam",
-    "TH": "Thailand", "CZ": "Czechia", "FI": "Finland", "DK": "Denmark",
-    "NO": "Norway", "GR": "Greece", "HU": "Hungary", "RO": "Romania",
-    "IE": "Ireland", "NZ": "New Zealand", "ZA": "South Africa",
-    "PK": "Pakistan", "BD": "Bangladesh", "SG": "Singapore", "CH": "Switzerland",
-    "AT": "Austria", "BE": "Belgium",
-}
+def _iso_table(filename, key):
+    """(alpha_2 or alpha_3 code -> English name) from the iso-codes package,
+    which is what desktops use for language and country names."""
+    try:
+        with open(os.path.join(ISO_DIR, filename), encoding="utf-8") as f:
+            entries = json.load(f).get(key, [])
+    except (OSError, ValueError):
+        return {}
+    names = {}
+    for entry in entries:
+        name = entry.get("name")
+        for code in ("alpha_2", "alpha_3"):
+            if entry.get(code) and name:
+                names.setdefault(entry[code], name)
+    return names
 
 
 def locale_label(locale_id):
     m = re.match(r"^([a-z]{2,3})(?:_([A-Z]{2}))?", locale_id)
     if not m:
         return locale_id
-    lang = _LANG.get(m.group(1), m.group(1))
-    terr = _TERRITORY.get(m.group(2) or "", m.group(2))
+    languages = _iso_table("iso_639-3.json", "639-3")
+    countries = _iso_table("iso_3166-1.json", "3166-1")
+    lang = languages.get(m.group(1), m.group(1))
+    terr = countries.get(m.group(2) or "", m.group(2))
     return "%s (%s)" % (lang, terr) if terr else lang
 
 
@@ -236,6 +231,35 @@ def _partial_user():
     return read_state().get("created_user")
 
 
+def check_password(password, username):
+    """Refuses a password the strength checker rejects, or one equal to the
+    username. The message is the checker's own, so it reads the same as any
+    other system password prompt."""
+    if not isinstance(password, str) or not password:
+        raise SetupError("Enter a password", "password")
+    if any(c in password for c in "\n\r\0"):
+        raise SetupError("That password can’t be used", "password")
+    if password == username:
+        raise SetupError("The password can’t be the same as the username", "password")
+    problem = password_problem(password)
+    if problem:
+        raise SetupError(problem, "password")
+
+
+def password_problem(password):
+    """Why libpwquality refuses `password`, or None."""
+    if DRYRUN:
+        # Tests run without libpwquality; the rule here is only a stand-in.
+        return None if len(password) >= 6 else "Use at least 6 characters"
+    proc = subprocess.run(
+        [PWSCORE], input=password + "\n", capture_output=True, text=True, check=False
+    )
+    if proc.returncode == 0:
+        return None
+    message = (proc.stderr or "").strip().splitlines()
+    return message[-1] if message else "That password is too weak"
+
+
 def validate(req):
     full_name = req.get("full_name")
     if (
@@ -246,13 +270,7 @@ def validate(req):
     ):
         raise SetupError("Enter your name", "full_name")
     check_username(req.get("username"))
-    password = req.get("password")
-    if not isinstance(password, str) or len(password) < MIN_PASSWORD:
-        raise SetupError("Use at least %d characters" % MIN_PASSWORD, "password")
-    if any(c in password for c in "\n\r\0"):
-        raise SetupError("That password can’t be used", "password")
-    if password == req["username"]:
-        raise SetupError("The password can’t be the same as the username", "password")
+    check_password(req.get("password"), req["username"])
     pin = req.get("pin")
     if pin is not None and not (isinstance(pin, str) and PIN_RE.match(pin)):
         raise SetupError("The PIN is exactly four digits", "pin")
@@ -299,8 +317,24 @@ def write_state(state):
 
 
 def remove_user(name):
-    """Undo a user this helper created (on retry or on a failed apply)."""
-    run(["userdel", "--remove", name], check=False)
+    """Undo a user this helper created (on retry or on a failed apply).
+
+    AccountsService removes the account, so its own view stays right; plain
+    userdel is the fallback if the service is not running."""
+    info = account_info(name)
+    removed = False
+    if info is not None:
+        try:
+            run([
+                "busctl", "call", "org.freedesktop.Accounts",
+                "/org/freedesktop/Accounts", "org.freedesktop.Accounts",
+                "DeleteUser", "xb", str(info[0]), "true",
+            ])
+            removed = True
+        except SetupError:
+            removed = False
+    if not removed:
+        run(["userdel", "--remove", name], check=False)
     try:
         os.remove(PIN_FILE)
     except OSError:
@@ -349,30 +383,22 @@ def write_pin(username, pin):
 
 
 def point_greetd_at(username, config_path=None, command=SESSION_COMMAND):
-    """Rewrite greetd's [initial_session] to start `command` as `username` on
-    the next login. Used both ways: setup session on, real session for the new
-    account."""
+    """Replace greetd's [initial_session] block: the session that starts
+    `command` as `username` on the next boot. Used both ways: the setup
+    session while setup runs, the real session once the account exists."""
     path = config_path or GREETD_CONFIG
     with open(path, encoding="utf-8") as f:
-        lines = f.read().splitlines()
-    out, section, seen = [], None, set()
-    for line in lines:
-        header = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
-        if header:
-            section = header.group(1)
-        elif section == "initial_session":
-            key = re.match(r"^\s*(user|command)\s*=", line)
-            if key:
-                seen.add(key.group(1))
-                value = username if key.group(1) == "user" else command
-                line = '%s = "%s"' % (key.group(1), value)
-        out.append(line)
-    if section != "initial_session" and not seen:
-        out += ["", "[initial_session]"]
-    for key, value in (("command", command), ("user", username)):
-        if key not in seen:
-            out.append('%s = "%s"' % (key, value))
-    atomic_write(path, "\n".join(out) + "\n")
+        kept, skipping = [], False
+        for line in f.read().splitlines():
+            header = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+            if header:
+                skipping = header.group(1) == "initial_session"
+            if not skipping:
+                kept.append(line)
+    while kept and not kept[-1].strip():
+        kept.pop()
+    kept += ["", "[initial_session]", 'command = "%s"' % command, 'user = "%s"' % username]
+    atomic_write(path, "\n".join(kept) + "\n")
 
 
 def boot_setup():
@@ -517,6 +543,9 @@ def handle(req):
         }
     if action == "check-username":
         check_username(req.get("username"))
+        return {}
+    if action == "check-password":
+        check_password(req.get("password"), req.get("username"))
         return {}
     if action == "reserve":
         reserve_user(req)

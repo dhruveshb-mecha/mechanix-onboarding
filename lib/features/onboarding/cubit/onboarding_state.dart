@@ -23,6 +23,7 @@ class OnboardingState extends Equatable {
     this.usernameEdited = false,
     this.usernameError,
     this.password = '',
+    this.passwordError,
     this.passwordConfirmation = '',
     this.pin = '',
     this.pinConfirmation = '',
@@ -48,6 +49,9 @@ class OnboardingState extends Equatable {
   /// Set when the helper rejected the name (taken, reserved).
   final String? usernameError;
   final String password;
+
+  /// Set when the system's password checker rejected the password.
+  final String? passwordError;
   final String passwordConfirmation;
   final String pin;
   final String pinConfirmation;
@@ -68,6 +72,7 @@ class OnboardingState extends Equatable {
     bool? usernameEdited,
     String? Function()? usernameError,
     String? password,
+    String? Function()? passwordError,
     String? passwordConfirmation,
     String? pin,
     String? pinConfirmation,
@@ -89,6 +94,9 @@ class OnboardingState extends Equatable {
           ? usernameError()
           : this.usernameError,
       password: password ?? this.password,
+      passwordError: passwordError != null
+          ? passwordError()
+          : this.passwordError,
       passwordConfirmation: passwordConfirmation ?? this.passwordConfirmation,
       pin: pin ?? this.pin,
       pinConfirmation: pinConfirmation ?? this.pinConfirmation,
@@ -111,6 +119,7 @@ class OnboardingState extends Equatable {
     usernameEdited,
     usernameError,
     password,
+    passwordError,
     passwordConfirmation,
     pin,
     pinConfirmation,

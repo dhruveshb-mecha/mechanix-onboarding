@@ -74,6 +74,14 @@ class HelperTest(unittest.TestCase):
             f.write(GREETD_SETUP)
         with open(os.path.join(self.root, "usr/share/X11/xkb/rules/base.lst"), "w") as f:
             f.write(XKB)
+        iso = os.path.join(self.root, "usr/share/iso-codes/json")
+        os.makedirs(iso, exist_ok=True)
+        with open(os.path.join(iso, "iso_639-3.json"), "w") as f:
+            json.dump({"639-3": [{"alpha_3": "eng", "alpha_2": "en", "name": "English"},
+                                 {"alpha_3": "deu", "alpha_2": "de", "name": "German"}]}, f)
+        with open(os.path.join(iso, "iso_3166-1.json"), "w") as f:
+            json.dump({"3166-1": [{"alpha_2": "IN", "name": "India"},
+                                  {"alpha_2": "US", "name": "United States"}]}, f)
         os.makedirs(os.path.join(self.root, "etc"), exist_ok=True)
         with open(os.path.join(self.root, "etc/group"), "w") as f:
             f.write("wheel:x:10:\nvideo:x:39:\nlp:x:7:\nkvm:x:36:\n")
@@ -111,9 +119,16 @@ class HelperTest(unittest.TestCase):
             if not (len(c) > 1 and (c[1].startswith("list-") or c[1] == "show"))
         ]
 
+    def assertRemoved(self, name):
+        """The account went through AccountsService, or userdel as the fallback."""
+        removed = [c for c in self.h.commands if c[0] == "userdel" and name in c] + [
+            c for c in self.h.commands if c[0] == "busctl" and "DeleteUser" in c
+        ]
+        self.assertTrue(removed, "%s was not removed: %s" % (name, self.h.commands))
+
     def settings_changes(self):
         """Changes that were applied, ignoring the cleanup of an account."""
-        return [c for c in self.changes() if c[0] != "userdel"]
+        return [c for c in self.changes() if c[0] not in ("userdel", "busctl")]
 
     def greetd(self):
         with open(os.path.join(self.root, "etc/greetd/config.toml")) as f:
@@ -248,7 +263,7 @@ class HelperTest(unittest.TestCase):
         finally:
             self.h.run = original
         self.assertFalse(reply["ok"])
-        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+        self.assertRemoved("ada")
         self.assertIn("mechanix-setup", self.greetd())  # config restored
         self.assertFalse(os.path.exists(self.h.STATE))
 
@@ -320,7 +335,7 @@ class HelperTest(unittest.TestCase):
         # the next setup run removes the half-made account and starts again
         self.h.commands.clear()
         self.assertTrue(self.apply(valid_request(username="ada2"))["ok"])
-        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+        self.assertRemoved("ada")
 
     def test_unfinished_setup_user_can_be_chosen_again(self):
         # setup created "ada", then power was lost before finish
@@ -333,7 +348,7 @@ class HelperTest(unittest.TestCase):
         finally:
             del self.h.username_taken
         self.assertTrue(reply["ok"], reply)
-        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+        self.assertRemoved("ada")
 
     def test_taken_username_is_refused_when_not_ours(self):
         self.h.username_taken = lambda name: name == "ada"
@@ -412,13 +427,90 @@ class HelperTest(unittest.TestCase):
         self.call({"action": "reserve", "username": "ada"})
         self.h.commands.clear()
         self.assertTrue(self.call({"action": "discard"})["ok"])
-        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+        self.assertRemoved("ada")
         self.assertFalse(os.path.exists(self.h.STATE))
 
     def test_admin_config_groups_are_added_to_the_created_account(self):
         self.write_admin_config("wheel,lp")
         self.apply(valid_request())
         self.assertIn(["usermod", "-aG", "wheel,lp", "ada"], self.h.commands)
+
+    # --- password strength (libpwquality) -----------------------------------
+
+    def test_check_password_action_reports_the_checker_message(self):
+        self.h.password_problem = lambda p: "The password is too short"
+        try:
+            reply = self.call({"action": "check-password", "username": "ada", "password": "xy"})
+        finally:
+            del self.h.password_problem
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["field"], "password")
+        self.assertEqual(reply["error"], "The password is too short")
+
+    def test_apply_refuses_a_password_the_checker_rejects(self):
+        self.h.password_problem = lambda p: "The password fails the dictionary check"
+        try:
+            reply = self.call({"action": "check-password", "username": "ada", "password": "password"})
+        finally:
+            del self.h.password_problem
+        self.assertFalse(reply["ok"])
+        self.assertIn("dictionary", reply["error"])
+
+    def test_password_problem_uses_pwscore_and_reads_the_password_from_stdin(self):
+        real_run = self.h.subprocess.run
+        seen = {}
+
+        class Done:
+            returncode = 1
+            stderr = "Warning: The password fails the dictionary check\n"
+
+        def fake(argv, input=None, **kw):
+            seen["argv"], seen["input"] = argv, input
+            return Done()
+
+        self.h.DRYRUN = False
+        self.h.subprocess.run = fake
+        try:
+            problem = self.h.password_problem("hunter2-secret")
+        finally:
+            self.h.subprocess.run = real_run
+            self.h.DRYRUN = True
+        self.assertEqual(seen["argv"], [self.h.PWSCORE])
+        self.assertEqual(seen["input"], "hunter2-secret\n")
+        self.assertIn("dictionary", problem)
+
+    def test_labels_come_from_iso_codes(self):
+        labels = {l["id"]: l["label"] for l in self.call({"action": "lists"})["locales"]}
+        self.assertEqual(labels["en_IN.UTF-8"], "English (India)")
+
+    def test_unknown_language_falls_back_to_its_code(self):
+        self.assertEqual(self.h.locale_label("xx_YY.UTF-8"), "xx (YY)")
+
+    # --- removal through AccountsService ------------------------------------
+
+    def test_removal_uses_accounts_service_when_the_account_exists(self):
+        self.add_account("ada", uid=1001)
+        self.h.remove_user("ada")
+        call = next(c for c in self.h.commands if c[0] == "busctl")
+        self.assertIn("DeleteUser", call)
+        self.assertIn("1001", call)
+        self.assertNotIn(["userdel", "--remove", "ada"], self.h.commands)
+
+    def test_removal_falls_back_to_userdel_if_the_service_fails(self):
+        self.add_account("ada", uid=1001)
+        original = self.h.run
+
+        def failing(argv, stdin=None, check=True):
+            if argv[0] == "busctl":
+                raise self.h.SetupError("busctl failed")
+            return original(argv, stdin, check)
+
+        self.h.run = failing
+        try:
+            self.h.remove_user("ada")
+        finally:
+            self.h.run = original
+        self.assertRemoved("ada")
 
     def test_finish_does_not_need_socket_condition_marker(self):
         # the marker is only written by finish, so the helper unit is never

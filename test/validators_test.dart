@@ -30,9 +30,9 @@ void main() {
   });
 
   group('password', () {
-    test('needs six characters', () {
-      expect(Validators.password('12345', username: 'ada'), isNotNull);
-      expect(Validators.password('123456', username: 'ada'), isNull);
+    test('is not judged for strength here; the system checker decides', () {
+      expect(Validators.password('12345', username: 'ada'), isNull);
+      expect(Validators.password('', username: 'ada'), isNotNull);
     });
 
     test('must differ from the username', () {

@@ -22,6 +22,8 @@ overrides:
       - openssl
       - accountsservice
       - polkit
+      - libpwquality
+      - iso-codes
 
 contents:
   # UI (Flutter bundle)

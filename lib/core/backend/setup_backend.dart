@@ -15,6 +15,10 @@ abstract class SetupBackend {
   /// reserved or malformed.
   Future<void> checkUsername(String username);
 
+  /// Throws [SetupException] (with `field: 'password'`) if the system's
+  /// password checker refuses the password.
+  Future<void> checkPassword(String username, String password);
+
   /// Creates the account, sets its password and PIN, and applies locale,
   /// keyboard and time zone.
   Future<void> apply(SetupRequest request);
@@ -89,6 +93,15 @@ class SocketSetupBackend implements SetupBackend {
   @override
   Future<void> checkUsername(String username) async {
     await _call({'action': 'check-username', 'username': username});
+  }
+
+  @override
+  Future<void> checkPassword(String username, String password) async {
+    await _call({
+      'action': 'check-password',
+      'username': username,
+      'password': password,
+    });
   }
 
   @override
@@ -170,11 +183,23 @@ class FakeSetupBackend implements SetupBackend {
 
   @override
   Future<void> checkUsername(String username) async {
-    await Future<void>.delayed(const Duration(milliseconds: 150));
+    await Future<void>.delayed(delay);
     if (_taken.contains(username)) {
       throw const SetupException(
         'That username is already in use',
         field: 'username',
+      );
+    }
+  }
+
+  @override
+  Future<void> checkPassword(String username, String password) async {
+    await Future<void>.delayed(delay);
+    // Stand-in for libpwquality; the device uses the real checker.
+    if (password.length < 6) {
+      throw const SetupException(
+        'Use at least 6 characters',
+        field: 'password',
       );
     }
   }

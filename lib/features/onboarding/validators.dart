@@ -4,8 +4,6 @@ class Validators {
   static final RegExp _username = RegExp(r'^[a-z_][a-z0-9_-]{0,31}$');
   static final RegExp _pin = RegExp(r'^[0-9]{4}$');
 
-  static const int minPasswordLength = 6;
-
   /// Names that would collide with system accounts or special logins.
   static const Set<String> reservedUsernames = {
     'root',
@@ -40,10 +38,10 @@ class Validators {
     return null;
   }
 
+  /// Only the rules the form can know. How strong the password is comes from
+  /// the system's password checker (libpwquality), through the helper.
   static String? password(String password, {required String username}) {
-    if (password.length < minPasswordLength) {
-      return 'Use at least $minPasswordLength characters';
-    }
+    if (password.isEmpty) return 'Enter a password';
     if (username.isNotEmpty && password == username) {
       return 'The password can’t be the same as the username';
     }
