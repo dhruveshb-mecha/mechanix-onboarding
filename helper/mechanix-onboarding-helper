@@ -310,32 +310,26 @@ def remove_user(name):
 def account_info(name):
     """(uid, shadow password field) of a local account, or None.
 
-    In dry-run the entries come from ROOT's passwd and shadow files, so tests
-    can stand in for AccountsService."""
-    if DRYRUN:
-        uid = shadow = None
-        try:
-            with open(ROOT + "/etc/passwd", encoding="utf-8") as f:
-                for line in f:
-                    fields = line.rstrip("\n").split(":")
-                    if fields[0] == name:
-                        uid = int(fields[2])
-            with open(ROOT + "/etc/shadow", encoding="utf-8") as f:
-                for line in f:
-                    fields = line.rstrip("\n").split(":")
-                    if fields[0] == name:
-                        shadow = fields[1]
-        except OSError:
-            return None
-        return None if uid is None else (uid, shadow or "")
-    import spwd  # Unix-only; only needed on the device
-
+    Read straight from passwd and shadow (the helper runs as root), so it
+    works the same on the device and in dry-run, where ROOT's copies stand in
+    for AccountsService's work in the tests."""
+    uid = shadow = None
     try:
-        entry = pwd.getpwnam(name)
-    except KeyError:
+        with open(ROOT + "/etc/passwd", encoding="utf-8") as f:
+            for line in f:
+                fields = line.rstrip("\n").split(":")
+                if len(fields) >= 3 and fields[0] == name:
+                    uid = int(fields[2])
+        with open(ROOT + "/etc/shadow", encoding="utf-8") as f:
+            for line in f:
+                fields = line.rstrip("\n").split(":")
+                if len(fields) >= 2 and fields[0] == name:
+                    shadow = fields[1]
+    except (OSError, ValueError):
         return None
-    shadow = spwd.getspnam(name).sp_pwdp
-    return entry.pw_uid, shadow
+    if uid is None:
+        return None
+    return uid, shadow or ""
 
 
 def hash_pin(pin):
