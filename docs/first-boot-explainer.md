@@ -209,7 +209,7 @@ disables the socket and the helper, so there is nothing left to call.
 | No Wi-Fi page | Connect Wi-Fi after login from Settings | Not started |
 | Setup interrupted after `apply` but before `finish` | Next boot runs the boot unit again, which points greetd back at setup; the retry removes the half-made account | Fixed (stage 1) |
 | English UI only | Language list shows installed locales; text stays English | Translations not started |
-| `u` vs `u!` for `mechanix-setup` | `u!` locks the account more strictly | Suggested, not applied |
+| `u` vs `u!` for `mechanix-setup` | `u!` marks the account expired, and greetd refuses to start its session (`ACCT_EXPIRED`) | Plain `u` used; `u!` must not be used |
 | Real hardware | Tested in QEMU, then flashed to Comet | Device test in progress |
 
 ---
