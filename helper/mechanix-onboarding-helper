@@ -220,8 +220,18 @@ def check_username(name):
         )
     if name in RESERVED:
         raise SetupError("That username is reserved", "username")
-    if username_taken(name):
+    # The account a previous, unfinished setup created is ours to replace:
+    # apply removes it before creating the new one.
+    if username_taken(name) and name != _partial_user():
         raise SetupError("That username is already in use", "username")
+
+
+def _partial_user():
+    """The account created by an earlier apply that never reached finish
+    (power lost or the UI closed in between), or None."""
+    if os.path.exists(MARKER):
+        return None
+    return read_state().get("created_user")
 
 
 def validate(req):

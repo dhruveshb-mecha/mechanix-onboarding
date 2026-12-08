@@ -306,6 +306,38 @@ class HelperTest(unittest.TestCase):
         self.assertTrue(self.call(valid_request(username="ada2"))["ok"])
         self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
 
+    def test_unfinished_setup_user_can_be_chosen_again(self):
+        # setup created "ada", then power was lost before finish
+        self.call(valid_request())
+        self.h.username_taken = lambda name: name == "ada"
+        try:
+            self.assertTrue(self.call({"action": "check-username", "username": "ada"})["ok"])
+            self.h.commands.clear()
+            reply = self.call(valid_request())
+        finally:
+            del self.h.username_taken
+        self.assertTrue(reply["ok"], reply)
+        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+
+    def test_taken_username_is_refused_when_not_ours(self):
+        self.h.username_taken = lambda name: name == "ada"
+        try:
+            reply = self.call({"action": "check-username", "username": "ada"})
+        finally:
+            del self.h.username_taken
+        self.assertFalse(reply["ok"])
+        self.assertEqual(reply["field"], "username")
+
+    def test_finished_setup_does_not_reclaim_its_user(self):
+        self.call(valid_request())
+        self.call({"action": "finish"})
+        self.h.username_taken = lambda name: name == "ada"
+        try:
+            reply = self.call({"action": "check-username", "username": "ada"})
+        finally:
+            del self.h.username_taken
+        self.assertFalse(reply["ok"])
+
     def test_finish_does_not_need_socket_condition_marker(self):
         # the marker is only written by finish, so the helper unit is never
         # blocked from serving the finish request itself
