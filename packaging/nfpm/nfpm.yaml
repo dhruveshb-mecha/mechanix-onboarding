@@ -23,6 +23,7 @@ overrides:
       - accountsservice
       - polkit
       - libpwquality
+      - cracklib-dicts
       - iso-codes
 
 contents:
