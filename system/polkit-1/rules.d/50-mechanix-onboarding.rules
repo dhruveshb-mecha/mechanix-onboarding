@@ -1,13 +1,20 @@
 // -*- mode: javascript -*-
 
-// Lets the first-boot setup account create the user it was asked to create,
-// with no password prompt. Only that one action, only for that one account,
-// and only from its local, active session (the setup screen).
+// Lets the first-boot setup account do what the wizard needs, with no password
+// prompt: create the user it was asked to create, and apply the time zone,
+// language and keyboard layout as they are picked. Only these actions, and only
+// from the setup account's local, active session (the setup screen).
 //
 // /usr/share/polkit-1/rules.d/50-mechanix-onboarding.rules
 
 polkit.addRule(function (action, subject) {
-    if (action.id !== "org.freedesktop.accounts.user-administration") {
+    var allowed = [
+        "org.freedesktop.accounts.user-administration", // create the user
+        "org.freedesktop.timedate1.set-timezone",       // time zone
+        "org.freedesktop.locale1.set-locale",           // language
+        "org.freedesktop.locale1.set-keyboard"          // keyboard layout
+    ];
+    if (allowed.indexOf(action.id) < 0) {
         return;
     }
     if (subject.user === "mechanix-setup" && subject.local && subject.active) {

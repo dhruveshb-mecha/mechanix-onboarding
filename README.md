@@ -113,6 +113,11 @@ cp ../mechanix-onboarding/dist/*.rpm mkosi.packages/
 - **Translations.** The UI is English only. The language page lists whatever
   locales are installed in the image (`localectl list-locales`); add
   `glibc-langpack-*` packages to the image to offer more.
-- **Keyboard layout applies to the console/X11 settings** (`localectl
-  set-x11-keymap`). Whether `mechanix-compositor` picks that up is not
-  verified.
+- **Keyboard layout.** Applied through `localectl set-x11-keymap` as it is
+  picked, and again at the end. Whether `mechanix-compositor` picks that up on
+  the device is not verified yet.
+
+Time zone, language and keyboard are applied over D-Bus (timedated and localed)
+as the person picks them, so the screens behind the wizard follow. The setup
+account may call only those actions, plus creating the user, through
+`system/polkit-1/rules.d/50-mechanix-onboarding.rules`.

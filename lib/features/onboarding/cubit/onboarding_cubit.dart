@@ -2,13 +2,20 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 
 import '../../../core/backend/models.dart';
 import '../../../core/backend/setup_backend.dart';
+import '../../../core/backend/system_settings.dart';
 import '../validators.dart';
 import 'onboarding_state.dart';
 
 class OnboardingCubit extends Cubit<OnboardingState> {
-  OnboardingCubit(this._backend) : super(const OnboardingState());
+  OnboardingCubit(this._backend, {SystemSettings? settings})
+    : _settings = settings,
+      super(const OnboardingState());
 
   final SetupBackend _backend;
+
+  /// Applies a choice to the running system as it is made. Null in the fake
+  /// backend, so design work never changes the machine.
+  final SystemSettings? _settings;
 
   Future<void> load() async {
     emit(state.copyWith(loadStatus: LoadStatus.loading));
@@ -58,9 +65,26 @@ class OnboardingCubit extends Cubit<OnboardingState> {
 
   // --- selections ---------------------------------------------------------
 
-  void selectLocale(String id) => emit(state.copyWith(locale: id));
-  void selectKeymap(String id) => emit(state.copyWith(keymap: id));
-  void selectTimezone(String id) => emit(state.copyWith(timezone: id));
+  void selectLocale(String id) {
+    emit(state.copyWith(locale: id));
+    _preview(() => _settings?.setLocale(id));
+  }
+
+  void selectKeymap(String id) {
+    emit(state.copyWith(keymap: id));
+    _preview(() => _settings?.setKeymap(id));
+  }
+
+  void selectTimezone(String id) {
+    emit(state.copyWith(timezone: id));
+    _preview(() => _settings?.setTimezone(id));
+  }
+
+  /// Best effort: a failed preview is not an error, because the final apply
+  /// sets the same value again and reports real problems.
+  void _preview(Future<void>? Function() change) {
+    change()?.catchError((Object _) {});
+  }
 
   // --- account fields -----------------------------------------------------
 
