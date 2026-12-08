@@ -23,20 +23,26 @@ first boot
                  │  JSON lines over /run/mechanix-onboarding/helper.sock
                  ▼
            mechanix-onboarding-helper@.service   (root, socket-activated)
-              useradd · chpasswd · PIN file · timedatectl · localectl ·
-              rewrites greetd's [initial_session] to the new user ·
-              finish: writes the marker, reboots
+              reserve · discard · chpasswd · PIN file · usermod ·
+              timedatectl · localectl · rewrites greetd's [initial_session] ·
+              finish: writes the marker, reboots ·
               boot: (run by the boot unit) selects the setup session
+  time zone, language and keyboard are also applied over D-Bus (timedated,
+  localed) as the person picks them
 
 every later boot: marker exists → the socket and setup units are skipped,
 greetd starts mechanix-session as the new user as before.
 ```
 
-Account creation: the app asks the helper to reserve the name, then creates
-the account through AccountsService (`CreateUser`, administrator), then asks
-the helper to finish it (password, PIN, groups, settings). A polkit rule lets
-only the setup account make that one call. If anything fails after the account
-exists, the helper removes it again.
+Account creation: the app asks the helper to reserve the name, creates the
+account through AccountsService (`CreateUser`, administrator), then asks the
+helper to finish it (password, PIN, groups, settings). If anything fails after
+the account exists, the helper removes it again.
+
+Polkit: `system/polkit-1/rules.d/50-mechanix-onboarding.rules` lets only the
+setup account, from its local active session, use these actions without a
+password: create the user, set the time zone, set the language, set the
+keyboard layout. Nothing else.
 
 | Part | Where | Runs as |
 |---|---|---|
@@ -45,11 +51,13 @@ exists, the helper removes it again.
 | Socket, units, setup session | `system/` | systemd / greetd |
 | Packaging | `packaging/nfpm/` | RPM `mechanix-onboarding` |
 
-Why a helper instead of polkit + AccountsService: the helper validates every
-value again (the UI isn't trusted), applies everything in one step, and rolls
-the user back if any later step fails. Its socket is owned by `mechanix-setup`
-with mode `0600` and only exists until setup is done, so there is no polkit
-rule to get wrong. See the module docstring in the helper for the protocol.
+Why a helper next to AccountsService: AccountsService creates the account
+(the standard way on Fedora), but it does not validate the wizard's choices or
+set the password and PIN without putting them on the bus. The helper does that,
+validates every value again (the UI isn't trusted), applies everything in one
+step, and rolls back if a later step fails. Its socket is owned by
+`mechanix-setup` with mode `0600` and only exists until setup is done. See the
+module docstring in the helper for the protocol.
 
 ### Security properties
 
@@ -66,7 +74,13 @@ rule to get wrong. See the module docstring in the helper for the protocol.
 - After `finish` the marker exists, the socket's `ConditionPathExists` fails,
   and the helper refuses `apply` even if reached some other way.
 - A failed or interrupted `apply` removes the half-created user, so setup can
-  simply be run again.
+  simply be run again. Power lost after `reserve` leaves the name reserved, and
+  the next setup run can use it.
+- The helper reads the new account from `passwd` and `shadow` directly, and
+  refuses an account that is a system account (UID under 1000) or already has a
+  password.
+- Writes to the state file, greetd config and marker are flushed to disk before
+  each rename, so a power cut cannot leave an empty file.
 
 ## Build and test (macOS)
 
@@ -108,8 +122,9 @@ cp ../mechanix-onboarding/dist/*.rpm mkosi.packages/
     skips lock/panel/home), started for the `mechanix-setup` user, plus a
     compact layout here for when only about half the screen is left. Until
     then the fields need a hardware keyboard.
-- **Wi-Fi page** (Fedora's flow has one). Needs NetworkManager access for the
-  setup account; it should reuse the approach in `mechanix-settings`.
+- **Wi-Fi page** (Fedora's flow has one). Skipped for now by decision. When it
+  is added it needs NetworkManager access for the setup account (a polkit
+  action of its own) and should reuse the approach in `mechanix-settings`.
 - **Translations.** The UI is English only. The language page lists whatever
   locales are installed in the image (`localectl list-locales`); add
   `glibc-langpack-*` packages to the image to offer more.
