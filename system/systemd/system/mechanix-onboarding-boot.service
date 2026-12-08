@@ -1,0 +1,18 @@
+[Unit]
+Description=Mechanix first-boot setup: select the setup session
+Documentation=https://github.com/mecha-org/mechanix-onboarding
+# Runs at every boot until setup is finished, before greetd picks its session.
+# Once the marker exists this unit is skipped and greetd is left alone.
+ConditionPathExists=!/var/lib/mechanix/setup-done
+DefaultDependencies=no
+After=local-fs.target
+Before=greetd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/mechanix-onboarding-helper boot
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

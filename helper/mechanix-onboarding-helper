@@ -14,6 +14,9 @@ Protocol: one JSON object per line in, one JSON object per line out.
    "full_name": ..., "username": ..., "password": ..., "pin": "1234"}
   {"action": "finish"}
 
+Run as `mechanix-onboarding-helper boot` by mechanix-onboarding-boot.service at
+every boot until setup is finished: it points greetd at the setup session.
+
 Every reply is {"ok": true, ...} or {"ok": false, "error": "...", "field": ...}.
 
 The UI is not trusted: every value is validated again here, and locale,
@@ -23,6 +26,7 @@ Testing: MECHANIX_ONBOARDING_DRYRUN=1 logs the commands instead of running
 them, and MECHANIX_ONBOARDING_ROOT=<dir> redirects the files this writes.
 """
 
+import configparser
 import grp
 import json
 import os
@@ -40,7 +44,11 @@ PIN_DIR = ROOT + "/etc/mechanix"
 PIN_FILE = PIN_DIR + "/pin.passwd"
 GREETD_CONFIG = ROOT + "/etc/greetd/config.toml"
 XKB_RULES = ROOT + "/usr/share/X11/xkb/rules/base.lst"
+ADMIN_CONFIG = ROOT + "/etc/xdg/mechanix-onboarding.conf"
 
+# The account that greetd logs in while no user exists yet, and its session.
+SETUP_USER = "mechanix-setup"
+SETUP_COMMAND = "/usr/bin/mechanix-setup-session"
 # What the real session runs once an account exists. Must match the command in
 # mecha-make's greetd config.
 SESSION_COMMAND = "/usr/bin/mechanix-session"
@@ -52,10 +60,10 @@ RESERVED = {
     "root", "greetd", "mechanix-setup", "nobody", "daemon", "bin", "sys",
     "sshd", "admin", "wheel",
 }
-# New users get these (when the group exists): `wheel` makes the first account
-# an administrator, since root is locked; `video` is what the old postinst
-# gave `mecha` for display/camera access.
-USER_GROUPS = ("wheel", "video")
+# Groups for the new account unless the admin config says otherwise. `wheel`
+# makes the first account an administrator, since root is locked; `video` is
+# for display/camera access.
+DEFAULT_USER_GROUPS = ("wheel", "video")
 
 
 class SetupError(Exception):
@@ -289,9 +297,10 @@ def write_pin(username, pin):
             os.chown(path, 0, grp.getgrnam(username).gr_gid)
 
 
-def point_greetd_at(username, config_path=None):
-    """Rewrite [initial_session] so the next boot auto-starts the real session
-    as the new user instead of the setup session."""
+def point_greetd_at(username, config_path=None, command=SESSION_COMMAND):
+    """Rewrite greetd's [initial_session] to start `command` as `username` on
+    the next login. Used both ways: setup session on, real session for the new
+    account."""
     path = config_path or GREETD_CONFIG
     with open(path, encoding="utf-8") as f:
         lines = f.read().splitlines()
@@ -304,12 +313,12 @@ def point_greetd_at(username, config_path=None):
             key = re.match(r"^\s*(user|command)\s*=", line)
             if key:
                 seen.add(key.group(1))
-                value = username if key.group(1) == "user" else SESSION_COMMAND
+                value = username if key.group(1) == "user" else command
                 line = '%s = "%s"' % (key.group(1), value)
         out.append(line)
     if section != "initial_session" and not seen:
         out += ["", "[initial_session]"]
-    for key, value in (("command", SESSION_COMMAND), ("user", username)):
+    for key, value in (("command", command), ("user", username)):
         if key not in seen:
             out.append('%s = "%s"' % (key, value))
     tmp = path + ".tmp"
@@ -318,11 +327,44 @@ def point_greetd_at(username, config_path=None):
     os.replace(tmp, path)
 
 
+def boot_setup():
+    """Run at every boot by mechanix-onboarding-boot.service, before greetd.
+
+    While setup is not finished, greetd's initial session is the setup
+    session. This also covers an interrupted setup: if the machine went down
+    after a user was created but before the reboot, the next boot is back in
+    setup, and `apply` removes the half-made account before it starts again.
+    Idempotent."""
+    if os.path.exists(MARKER):
+        return
+    point_greetd_at(SETUP_USER, command=SETUP_COMMAND)
+
+
+def configured_groups():
+    """Groups for the new account: [Accounts] UserGroups in the admin config,
+    default wheel,video. Every group must exist; a bad config refuses setup
+    rather than quietly giving the account fewer rights than intended."""
+    parser = configparser.ConfigParser(interpolation=None)
+    try:
+        parser.read(ADMIN_CONFIG, encoding="utf-8")
+    except (OSError, configparser.Error):
+        pass
+    raw = parser.get("Accounts", "UserGroups", fallback="")
+    names = [g.strip() for g in raw.split(",") if g.strip()] or list(DEFAULT_USER_GROUPS)
+    for name in names:
+        if not USERNAME_RE.match(name):
+            raise SetupError("Invalid group in %s: %s" % (ADMIN_CONFIG, name))
+        if not _group_exists(name):
+            raise SetupError("Group %s does not exist on this system" % name)
+    return names
+
+
 def apply_setup(req):
     if os.path.exists(MARKER):
         raise SetupError("Setup has already been completed")
     validate(req)
     username = req["username"]
+    groups = configured_groups()
 
     # A previous attempt that created a user but never finished: start clean.
     previous = read_state().get("created_user")
@@ -333,13 +375,11 @@ def apply_setup(req):
         greetd_backup = f.read()
     created = False
     try:
-        groups = [g for g in USER_GROUPS if _group_exists(g)]
         useradd = [
             "useradd", "--create-home", "--shell", "/bin/bash",
             "--comment", req["full_name"].strip(),
         ]
-        if groups:
-            useradd += ["--groups", ",".join(groups)]
+        useradd += ["--groups", ",".join(groups)]
         run(useradd + [username])
         created = True
         write_state({"created_user": username})
@@ -365,7 +405,12 @@ def apply_setup(req):
 
 def _group_exists(name):
     if DRYRUN:
-        return True
+        # Tests may provide a group file under ROOT; without one, assume yes.
+        path = ROOT + "/etc/group"
+        if not os.path.exists(path):
+            return True
+        with open(path, encoding="utf-8") as f:
+            return any(line.split(":", 1)[0] == name for line in f)
     try:
         grp.getgrnam(name)
         return True
@@ -432,4 +477,10 @@ def serve(stdin=None, stdout=None):
 
 
 if __name__ == "__main__":
-    serve()
+    if len(sys.argv) == 2 and sys.argv[1] == "boot":
+        boot_setup()
+    elif len(sys.argv) == 1:
+        serve()  # socket-activated: one connection on stdin/stdout
+    else:
+        print("usage: mechanix-onboarding-helper [boot]", file=sys.stderr)
+        sys.exit(2)

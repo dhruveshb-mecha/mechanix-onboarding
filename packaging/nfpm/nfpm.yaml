@@ -49,6 +49,8 @@ contents:
     dst: /usr/libexec/mechanix-onboarding-helper
     file_info:
       mode: 0755
+  - src: ./system/systemd/system/mechanix-onboarding-boot.service
+    dst: /usr/lib/systemd/system/mechanix-onboarding-boot.service
   - src: ./system/systemd/system/mechanix-onboarding-helper.socket
     dst: /usr/lib/systemd/system/mechanix-onboarding-helper.socket
   - src: ./system/systemd/system/mechanix-onboarding-helper@.service
@@ -61,6 +63,11 @@ contents:
     dst: /usr/lib/sysusers.d/mechanix-onboarding.conf
   - src: ./system/tmpfiles.d/mechanix-onboarding.conf
     dst: /usr/lib/tmpfiles.d/mechanix-onboarding.conf
+
+  # Admin settings (groups for the new account); kept on upgrade
+  - src: ./system/xdg/mechanix-onboarding.conf
+    dst: /etc/xdg/mechanix-onboarding.conf
+    type: config|noreplace
 
 scripts:
   postinstall: ./packaging/nfpm/scripts/postinstall.sh

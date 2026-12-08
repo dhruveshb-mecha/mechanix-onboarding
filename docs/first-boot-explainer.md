@@ -108,6 +108,7 @@ sequenceDiagram
     participant HE as helper (root, per connection)
 
     SD->>SK: start socket (only if /var/lib/mechanix/setup-done is absent)
+    SD->>SD: boot unit: greetd [initial_session] = mechanix-setup (only if marker absent)
     SD->>GR: start greetd
     GR->>SS: [initial_session] runs as mechanix-setup
     SS->>CO: systemctl --user start compositor
@@ -137,7 +138,9 @@ What each systemd piece does:
 | `mechanix-onboarding.service` | `system/systemd/user/` | The Flutter app. Bound to the compositor. Restarts on failure. |
 | `mechanix-setup-session` | `system/bin/` | The script greetd runs. Starts the compositor and the app, waits for the app to exit, then stops the compositor. |
 | `sysusers.d/mechanix-onboarding.conf` | `system/sysusers.d/` | Creates the fixed `mechanix-setup` system account, in group `video`. |
-| `tmpfiles.d/mechanix-onboarding.conf` | `system/tmpfiles.d/` | Creates `/var/lib/mechanix` and `/var/lib/mechanix-setup`. |
+| `mechanix-onboarding-boot.service` | `system/systemd/system/` | Oneshot before greetd, runs while the marker is absent. Points greetd at the setup session, so an interrupted setup always comes back to setup. |
+| `xdg/mechanix-onboarding.conf` | `system/xdg/` | Admin setting `[Accounts] UserGroups` (default `wheel,video`). Installed to `/etc/xdg`. |
+| `tmpfiles.d/mechanix-onboarding.conf` | `system/tmpfiles.d/` | Creates `/var/lib/mechanix` (marker and state) and `/run/mechanix-setup` (the setup account's home). |
 | `85-mechanix-onboarding.preset` | `system/presets/` | Enables the socket in the image. |
 
 ---
@@ -147,12 +150,14 @@ What each systemd piece does:
 ```mermaid
 flowchart TD
     B([Power on]) --> M{"/var/lib/mechanix/setup-done<br/>exists?"}
-    M -- No --> S1["Socket and setup units start"]
+    M -- No --> S0["Boot unit points greetd at the setup session"]
+    S0 --> S1["Socket and setup units start"]
     S1 --> S2["greetd: [initial_session]<br/>= mechanix-setup + setup session"]
     S2 --> S3["Person completes setup"]
     S3 --> S4["helper apply:<br/>user created, greetd rewritten"]
     S4 --> S5["helper finish:<br/>marker written, reboot"]
     S5 --> B
+    S4 -. "power lost before finish" .-> B
 
     M -- Yes --> N1["Socket and setup units skipped<br/>(ConditionPathExists fails)"]
     N1 --> N2["greetd: [initial_session]<br/>= new user + mechanix-session"]
@@ -202,7 +207,7 @@ disables the socket and the helper, so there is nothing left to call.
 |---|---|---|
 | No on-screen keyboard | Needs a USB keyboard during setup on the touch-only Comet | Needs a keyboard-only mode in `mechanix-launcher` |
 | No Wi-Fi page | Connect Wi-Fi after login from Settings | Not started |
-| Setup interrupted after `apply` but before `finish` | Next boot logs into the new account, but the helper socket stays open until the marker exists | Could write the marker together with the greetd change |
+| Setup interrupted after `apply` but before `finish` | Next boot runs the boot unit again, which points greetd back at setup; the retry removes the half-made account | Fixed (stage 1) |
 | English UI only | Language list shows installed locales; text stays English | Translations not started |
 | `u` vs `u!` for `mechanix-setup` | `u!` locks the account more strictly | Suggested, not applied |
 | Real hardware | Tested in QEMU, then flashed to Comet | Device test in progress |

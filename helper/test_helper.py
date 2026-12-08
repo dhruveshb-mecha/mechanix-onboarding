@@ -74,6 +74,9 @@ class HelperTest(unittest.TestCase):
             f.write(GREETD_SETUP)
         with open(os.path.join(self.root, "usr/share/X11/xkb/rules/base.lst"), "w") as f:
             f.write(XKB)
+        os.makedirs(os.path.join(self.root, "etc"), exist_ok=True)
+        with open(os.path.join(self.root, "etc/group"), "w") as f:
+            f.write("wheel:x:10:\nvideo:x:39:\nlp:x:7:\nkvm:x:36:\n")
         self.h = load_helper(self.root)
         self.h.commands.clear()
 
@@ -236,6 +239,80 @@ class HelperTest(unittest.TestCase):
         self.h.write_state({"created_user": "olduser"})
         self.call(valid_request())
         self.assertIn(["userdel", "--remove", "olduser"], self.h.commands)
+
+    # --- admin config ------------------------------------------------------
+
+    def write_admin_config(self, groups):
+        os.makedirs(os.path.join(self.root, "etc/xdg"), exist_ok=True)
+        with open(os.path.join(self.root, "etc/xdg/mechanix-onboarding.conf"), "w") as f:
+            f.write("[Accounts]\nUserGroups=%s\n" % groups)
+
+    def test_default_groups_without_admin_config(self):
+        self.assertEqual(self.h.configured_groups(), ["wheel", "video"])
+
+    def test_admin_config_sets_groups(self):
+        self.write_admin_config("wheel, lp ,kvm")
+        self.assertEqual(self.h.configured_groups(), ["wheel", "lp", "kvm"])
+        self.call(valid_request())
+        useradd = next(c for c in self.h.commands if c[0] == "useradd")
+        self.assertIn("wheel,lp,kvm", useradd)
+
+    def test_missing_configured_group_refuses_setup(self):
+        self.write_admin_config("wheel,nosuchgroup")
+        reply = self.call(valid_request())
+        self.assertFalse(reply["ok"])
+        self.assertIn("nosuchgroup", reply["error"])
+        self.assertEqual(self.changes(), [])
+
+    def test_bad_group_name_in_admin_config_refuses_setup(self):
+        self.write_admin_config("wheel,bad name")
+        reply = self.call(valid_request())
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.changes(), [])
+
+    # --- boot step ----------------------------------------------------------
+
+    def test_boot_puts_setup_session_in_greetd(self):
+        self.h.boot_setup()
+        cfg = self.greetd()
+        self.assertIn('user = "mechanix-setup"', cfg)
+        self.assertIn('command = "/usr/bin/mechanix-setup-session"', cfg)
+        self.assertIn('user = "greetd"', cfg)  # login session untouched
+
+    def test_boot_is_idempotent(self):
+        self.h.boot_setup()
+        once = self.greetd()
+        self.h.boot_setup()
+        self.assertEqual(self.greetd(), once)
+
+    def test_boot_does_nothing_once_setup_is_done(self):
+        self.call(valid_request())
+        self.h.commands.clear()
+        with open(self.h.MARKER, "w") as f:
+            f.write("x")
+        before = self.greetd()
+        self.h.boot_setup()
+        self.assertEqual(self.greetd(), before)
+        self.assertIn('user = "ada"', before)
+
+    def test_interrupted_setup_returns_to_setup_at_next_boot(self):
+        # apply finished, but the machine went down before finish wrote the marker
+        self.call(valid_request())
+        self.assertIn('user = "ada"', self.greetd())
+        self.h.boot_setup()
+        self.assertIn('user = "mechanix-setup"', self.greetd())
+        # the next setup run removes the half-made account and starts again
+        self.h.commands.clear()
+        self.assertTrue(self.call(valid_request(username="ada2"))["ok"])
+        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+
+    def test_finish_does_not_need_socket_condition_marker(self):
+        # the marker is only written by finish, so the helper unit is never
+        # blocked from serving the finish request itself
+        self.call(valid_request())
+        self.assertFalse(os.path.exists(self.h.MARKER))
+        self.assertTrue(self.call({"action": "finish"})["ok"])
+        self.assertTrue(os.path.exists(self.h.MARKER))
 
     # --- finish ------------------------------------------------------------
 

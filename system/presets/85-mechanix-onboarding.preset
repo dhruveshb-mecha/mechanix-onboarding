@@ -1,1 +1,2 @@
+enable mechanix-onboarding-boot.service
 enable mechanix-onboarding-helper.socket

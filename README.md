@@ -13,7 +13,10 @@ Root stays locked; the first account is an administrator (`wheel`).
 ## How it works
 
 ```
-first boot, no /var/lib/mechanix/setup-done
+every boot while /var/lib/mechanix/setup-done is missing
+  mechanix-onboarding-boot.service (oneshot, before greetd)
+     └─ points greetd's [initial_session] at the setup account
+first boot
   greetd [initial_session]  user=mechanix-setup
      └─ /usr/bin/mechanix-setup-session      compositor + this app (no launcher)
            └─ mechanix_onboarding (Flutter, runs unprivileged)
@@ -23,6 +26,7 @@ first boot, no /var/lib/mechanix/setup-done
               useradd · chpasswd · PIN file · timedatectl · localectl ·
               rewrites greetd's [initial_session] to the new user ·
               finish: writes the marker, reboots
+              boot: (run by the boot unit) selects the setup session
 
 every later boot: marker exists → the socket and setup units are skipped,
 greetd starts mechanix-session as the new user as before.
@@ -51,6 +55,8 @@ rule to get wrong. See the module docstring in the helper for the protocol.
 - Locale, keyboard layout and time zone must be members of what the system
   itself lists; usernames are checked against a strict pattern, a reserved
   list, and existing users and groups.
+- If power is lost mid-setup, the next boot selects the setup session again
+  (the boot unit runs until the marker exists); a retry removes the half-made account.
 - After `finish` the marker exists, the socket's `ConditionPathExists` fails,
   and the helper refuses `apply` even if reached some other way.
 - A failed or interrupted `apply` removes the half-created user, so setup can
