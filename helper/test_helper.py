@@ -68,7 +68,7 @@ class HelperTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = self.tmp.name
-        for d in ("etc/greetd", "var/lib/mechanix", "usr/share/X11/xkb/rules"):
+        for d in ("etc/greetd", "etc/xdg", "var/lib/mechanix", "usr/share/X11/xkb/rules"):
             os.makedirs(os.path.join(self.root, d))
         with open(os.path.join(self.root, "etc/greetd/config.toml"), "w") as f:
             f.write(GREETD_SETUP)
@@ -88,12 +88,32 @@ class HelperTest(unittest.TestCase):
         self.h.serve(io.StringIO(json.dumps(req) + "\n"), out)
         return json.loads(out.getvalue())
 
+    def add_account(self, name, uid=1000, shadow="!"):
+        """Stand-in for AccountsService: the account exists with no password."""
+        with open(os.path.join(self.root, "etc/passwd"), "a") as f:
+            f.write("%s:x:%d:%d:%s:/home/%s:/bin/bash\n" % (name, uid, uid, name, name))
+        with open(os.path.join(self.root, "etc/shadow"), "a") as f:
+            f.write("%s:%s:19000:0:99999:7:::\n" % (name, shadow))
+
+    def apply(self, req):
+        """What the app does: reserve the name, AccountsService creates the
+        account, then apply. Returns the apply reply."""
+        reserved = self.call({"action": "reserve", "username": req["username"]})
+        if not reserved["ok"]:
+            return reserved
+        self.add_account(req["username"])
+        return self.call(req)
+
     def changes(self):
         """Commands that change the system (not read-only list/show lookups)."""
         return [
             c for c in self.h.commands
             if not (len(c) > 1 and (c[1].startswith("list-") or c[1] == "show"))
         ]
+
+    def settings_changes(self):
+        """Changes that were applied, ignoring the cleanup of an account."""
+        return [c for c in self.changes() if c[0] != "userdel"]
 
     def greetd(self):
         with open(os.path.join(self.root, "etc/greetd/config.toml")) as f:
@@ -135,27 +155,24 @@ class HelperTest(unittest.TestCase):
     # --- apply -------------------------------------------------------------
 
     def test_apply_runs_expected_commands(self):
-        reply = self.call(valid_request())
+        reply = self.apply(valid_request())
         self.assertTrue(reply["ok"], reply)
         cmds = self.h.commands
-        useradd = next(c for c in cmds if c[0] == "useradd")
-        self.assertEqual(useradd[-1], "ada")
-        self.assertIn("--groups", useradd)
-        self.assertIn("wheel,video", useradd)
-        self.assertIn("Ada Lovelace", useradd)
+        self.assertFalse(any(c[0] == "useradd" for c in cmds))  # AccountsService's job
+        self.assertIn(["usermod", "-aG", "wheel,video", "ada"], cmds)
         self.assertIn(["chpasswd"], cmds)
         self.assertIn(["timedatectl", "set-timezone", "Asia/Kolkata"], cmds)
         self.assertIn(["localectl", "set-locale", "LANG=en_IN.UTF-8"], cmds)
         self.assertIn(["localectl", "set-x11-keymap", "us"], cmds)
 
     def test_secrets_never_appear_in_commands(self):
-        self.call(valid_request(password="s3cr3t-pass", pin="9876"))
+        self.apply(valid_request(password="s3cr3t-pass", pin="9876"))
         flat = " ".join(" ".join(c) for c in self.h.commands)
         self.assertNotIn("s3cr3t-pass", flat)
         self.assertNotIn("9876", flat)
 
     def test_apply_points_greetd_at_the_new_user(self):
-        self.call(valid_request())
+        self.apply(valid_request())
         cfg = self.greetd()
         self.assertIn('user = "ada"', cfg)
         self.assertIn('command = "/usr/bin/mechanix-session"', cfg)
@@ -165,7 +182,7 @@ class HelperTest(unittest.TestCase):
         self.assertIn('command = "agreety --cmd /bin/sh"', cfg)
 
     def test_pin_file_written_with_hash_and_tight_mode(self):
-        self.call(valid_request())
+        self.apply(valid_request())
         path = os.path.join(self.root, "etc/mechanix/pin.passwd")
         with open(path) as f:
             line = f.read()
@@ -176,7 +193,7 @@ class HelperTest(unittest.TestCase):
         )
 
     def test_no_pin_means_no_pin_file(self):
-        self.call(valid_request(pin=None))
+        self.apply(valid_request(pin=None))
         self.assertFalse(
             os.path.exists(os.path.join(self.root, "etc/mechanix/pin.passwd"))
         )
@@ -187,10 +204,10 @@ class HelperTest(unittest.TestCase):
             ("locale", "xx_XX.UTF-8", "locale"),
             ("keymap", "klingon", "keymap"),
         ]:
-            reply = self.call(valid_request(**{key: value}))
+            reply = self.apply(valid_request(**{key: value}))
             self.assertFalse(reply["ok"], key)
             self.assertEqual(reply["field"], field)
-        self.assertEqual(self.changes(), [])  # nothing changed
+        self.assertEqual(self.settings_changes(), [])  # nothing changed
 
     def test_bad_values_are_refused_before_anything_runs(self):
         cases = [
@@ -204,18 +221,18 @@ class HelperTest(unittest.TestCase):
             ({"full_name": "a:b"}, "full_name"),
         ]
         for overrides, field in cases:
-            reply = self.call(valid_request(**overrides))
+            reply = self.apply(valid_request(**overrides))
             self.assertFalse(reply["ok"], overrides)
             self.assertEqual(reply["field"], field, overrides)
-        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.settings_changes(), [])
         self.assertIn("mechanix-setup", self.greetd())
 
     def test_apply_refused_once_setup_is_done(self):
         with open(self.h.MARKER, "w") as f:
             f.write("x")
-        reply = self.call(valid_request())
+        reply = self.apply(valid_request())
         self.assertFalse(reply["ok"])
-        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.settings_changes(), [])
 
     def test_failed_apply_rolls_back(self):
         original = self.h.run
@@ -227,7 +244,7 @@ class HelperTest(unittest.TestCase):
 
         self.h.run = failing
         try:
-            reply = self.call(valid_request())
+            reply = self.apply(valid_request())
         finally:
             self.h.run = original
         self.assertFalse(reply["ok"])
@@ -237,7 +254,7 @@ class HelperTest(unittest.TestCase):
 
     def test_retry_removes_the_previous_partial_user(self):
         self.h.write_state({"created_user": "olduser"})
-        self.call(valid_request())
+        self.apply(valid_request())
         self.assertIn(["userdel", "--remove", "olduser"], self.h.commands)
 
     # --- admin config ------------------------------------------------------
@@ -253,22 +270,21 @@ class HelperTest(unittest.TestCase):
     def test_admin_config_sets_groups(self):
         self.write_admin_config("wheel, lp ,kvm")
         self.assertEqual(self.h.configured_groups(), ["wheel", "lp", "kvm"])
-        self.call(valid_request())
-        useradd = next(c for c in self.h.commands if c[0] == "useradd")
-        self.assertIn("wheel,lp,kvm", useradd)
+        self.apply(valid_request())
+        self.assertIn(["usermod", "-aG", "wheel,lp,kvm", "ada"], self.h.commands)
 
     def test_missing_configured_group_refuses_setup(self):
         self.write_admin_config("wheel,nosuchgroup")
-        reply = self.call(valid_request())
+        reply = self.apply(valid_request())
         self.assertFalse(reply["ok"])
         self.assertIn("nosuchgroup", reply["error"])
-        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.settings_changes(), [])
 
     def test_bad_group_name_in_admin_config_refuses_setup(self):
         self.write_admin_config("wheel,bad name")
-        reply = self.call(valid_request())
+        reply = self.apply(valid_request())
         self.assertFalse(reply["ok"])
-        self.assertEqual(self.changes(), [])
+        self.assertEqual(self.settings_changes(), [])
 
     # --- boot step ----------------------------------------------------------
 
@@ -286,7 +302,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(self.greetd(), once)
 
     def test_boot_does_nothing_once_setup_is_done(self):
-        self.call(valid_request())
+        self.apply(valid_request())
         self.h.commands.clear()
         with open(self.h.MARKER, "w") as f:
             f.write("x")
@@ -297,23 +313,23 @@ class HelperTest(unittest.TestCase):
 
     def test_interrupted_setup_returns_to_setup_at_next_boot(self):
         # apply finished, but the machine went down before finish wrote the marker
-        self.call(valid_request())
+        self.apply(valid_request())
         self.assertIn('user = "ada"', self.greetd())
         self.h.boot_setup()
         self.assertIn('user = "mechanix-setup"', self.greetd())
         # the next setup run removes the half-made account and starts again
         self.h.commands.clear()
-        self.assertTrue(self.call(valid_request(username="ada2"))["ok"])
+        self.assertTrue(self.apply(valid_request(username="ada2"))["ok"])
         self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
 
     def test_unfinished_setup_user_can_be_chosen_again(self):
         # setup created "ada", then power was lost before finish
-        self.call(valid_request())
+        self.apply(valid_request())
         self.h.username_taken = lambda name: name == "ada"
         try:
             self.assertTrue(self.call({"action": "check-username", "username": "ada"})["ok"])
             self.h.commands.clear()
-            reply = self.call(valid_request())
+            reply = self.apply(valid_request())
         finally:
             del self.h.username_taken
         self.assertTrue(reply["ok"], reply)
@@ -329,7 +345,7 @@ class HelperTest(unittest.TestCase):
         self.assertEqual(reply["field"], "username")
 
     def test_finished_setup_does_not_reclaim_its_user(self):
-        self.call(valid_request())
+        self.apply(valid_request())
         self.call({"action": "finish"})
         self.h.username_taken = lambda name: name == "ada"
         try:
@@ -356,10 +372,58 @@ class HelperTest(unittest.TestCase):
         self.assertGreaterEqual(len(synced), 2)  # the file, then its directory
         self.assertEqual(self.h.read_state(), {"created_user": "ada"})
 
+    # --- AccountsService hand-off -----------------------------------------
+
+    def test_apply_needs_a_reserved_name(self):
+        self.add_account("ada")
+        reply = self.call(valid_request())  # no reserve first
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.settings_changes(), [])
+
+    def test_apply_refuses_an_account_that_already_has_a_password(self):
+        self.call({"action": "reserve", "username": "ada"})
+        self.add_account("ada", shadow="$6$salt$hashedalready")
+        reply = self.call(valid_request())
+        self.assertFalse(reply["ok"])
+        self.assertIn("already has a password", reply["error"])
+        self.assertEqual(self.settings_changes(), [])
+
+    def test_apply_refuses_a_system_account(self):
+        self.call({"action": "reserve", "username": "ada"})
+        self.add_account("ada", uid=500)
+        reply = self.call(valid_request())
+        self.assertFalse(reply["ok"])
+        self.assertEqual(self.settings_changes(), [])
+
+    def test_reserve_replaces_the_previous_unfinished_account(self):
+        self.h.write_state({"created_user": "olduser"})
+        self.h.commands.clear()
+        reply = self.call({"action": "reserve", "username": "ada"})
+        self.assertTrue(reply["ok"], reply)
+        self.assertIn(["userdel", "--remove", "olduser"], self.h.commands)
+        self.assertEqual(self.h.read_state(), {"created_user": "ada"})
+
+    def test_reserve_refused_once_setup_is_done(self):
+        with open(self.h.MARKER, "w") as f:
+            f.write("x")
+        self.assertFalse(self.call({"action": "reserve", "username": "ada"})["ok"])
+
+    def test_discard_removes_the_reserved_account(self):
+        self.call({"action": "reserve", "username": "ada"})
+        self.h.commands.clear()
+        self.assertTrue(self.call({"action": "discard"})["ok"])
+        self.assertIn(["userdel", "--remove", "ada"], self.h.commands)
+        self.assertFalse(os.path.exists(self.h.STATE))
+
+    def test_admin_config_groups_are_added_to_the_created_account(self):
+        self.write_admin_config("wheel,lp")
+        self.apply(valid_request())
+        self.assertIn(["usermod", "-aG", "wheel,lp", "ada"], self.h.commands)
+
     def test_finish_does_not_need_socket_condition_marker(self):
         # the marker is only written by finish, so the helper unit is never
         # blocked from serving the finish request itself
-        self.call(valid_request())
+        self.apply(valid_request())
         self.assertFalse(os.path.exists(self.h.MARKER))
         self.assertTrue(self.call({"action": "finish"})["ok"])
         self.assertTrue(os.path.exists(self.h.MARKER))
@@ -372,7 +436,7 @@ class HelperTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.h.MARKER))
 
     def test_finish_writes_marker_and_reboots(self):
-        self.call(valid_request())
+        self.apply(valid_request())
         self.h.commands.clear()
         reply = self.call({"action": "finish"})
         self.assertTrue(reply["ok"], reply)
@@ -396,7 +460,7 @@ class HelperTest(unittest.TestCase):
 
         self.h.apply_setup = boom
         try:
-            reply = self.call(valid_request(password="hunter2"))
+            reply = self.apply(valid_request(password="hunter2"))
         finally:
             self.h.apply_setup = original
         self.assertEqual(reply, {"ok": False, "error": "Internal error"})

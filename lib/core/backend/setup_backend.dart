@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'account_creator.dart';
 import 'models.dart';
 
 /// Talks to the privileged first-boot helper. The UI itself never runs as
@@ -14,7 +15,8 @@ abstract class SetupBackend {
   /// reserved or malformed.
   Future<void> checkUsername(String username);
 
-  /// Creates the user and applies locale, keyboard and time zone.
+  /// Creates the account, sets its password and PIN, and applies locale,
+  /// keyboard and time zone.
   Future<void> apply(SetupRequest request);
 
   /// Marks setup complete and reboots into the new account.
@@ -27,10 +29,12 @@ class SocketSetupBackend implements SetupBackend {
   SocketSetupBackend({
     this.path = '/run/mechanix-onboarding/helper.sock',
     this.timeout = const Duration(seconds: 90),
-  });
+    AccountCreator? accounts,
+  }) : _accounts = accounts ?? AccountsServiceCreator();
 
   final String path;
   final Duration timeout;
+  final AccountCreator _accounts;
 
   Future<Map<String, dynamic>> _call(Map<String, Object?> request) async {
     final socket = await Socket.connect(
@@ -89,7 +93,31 @@ class SocketSetupBackend implements SetupBackend {
 
   @override
   Future<void> apply(SetupRequest request) async {
+    // 1. The helper checks the name and remembers it, so an interrupted
+    //    setup can be retried with the same name.
+    await _call({'action': 'reserve', 'username': request.username});
+    // 2. AccountsService creates the account.
+    try {
+      await _accounts.createUser(
+        name: request.username,
+        fullName: request.fullName,
+        administrator: true,
+      );
+    } on SetupException {
+      await _discardQuietly();
+      rethrow;
+    }
+    // 3. The helper sets the password, PIN and settings on that account. If
+    //    this step fails, the helper removes the account again.
     await _call({'action': 'apply', ...request.toJson()});
+  }
+
+  Future<void> _discardQuietly() async {
+    try {
+      await _call({'action': 'discard'});
+    } on Object {
+      // Nothing more to do: the next setup run replaces the reserved name.
+    }
   }
 
   @override

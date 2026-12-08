@@ -20,6 +20,8 @@ overrides:
       - greetd
       - shadow-utils
       - openssl
+      - accountsservice
+      - polkit
 
 contents:
   # UI (Flutter bundle)
@@ -57,6 +59,10 @@ contents:
     dst: /usr/lib/systemd/system/mechanix-onboarding-helper@.service
   - src: ./system/presets/85-mechanix-onboarding.preset
     dst: /usr/lib/systemd/system-preset/85-mechanix-onboarding.preset
+
+  # Lets the setup account ask AccountsService to create the user it chose
+  - src: ./system/polkit-1/rules.d/50-mechanix-onboarding.rules
+    dst: /usr/share/polkit-1/rules.d/50-mechanix-onboarding.rules
 
   # The setup account and its state directories
   - src: ./system/sysusers.d/mechanix-onboarding.conf

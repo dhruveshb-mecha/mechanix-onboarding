@@ -10,6 +10,7 @@ dependencies:
   flutter:
     sdk: flutter
   bloc: ^9.2.1
+  dbus: ^0.7.15
   flutter_bloc: ^9.1.1
   equatable: ^2.0.8
 

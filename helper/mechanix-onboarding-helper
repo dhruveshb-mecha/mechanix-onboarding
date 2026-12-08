@@ -10,6 +10,8 @@ Protocol: one JSON object per line in, one JSON object per line out.
 
   {"action": "lists"}
   {"action": "check-username", "username": "ada"}
+  {"action": "reserve", "username": "ada"}   before AccountsService creates it
+  {"action": "discard"}                      if creating it failed
   {"action": "apply", "locale": ..., "keymap": ..., "timezone": ...,
    "full_name": ..., "username": ..., "password": ..., "pin": "1234"}
   {"action": "finish"}
@@ -305,6 +307,37 @@ def remove_user(name):
         pass
 
 
+def account_info(name):
+    """(uid, shadow password field) of a local account, or None.
+
+    In dry-run the entries come from ROOT's passwd and shadow files, so tests
+    can stand in for AccountsService."""
+    if DRYRUN:
+        uid = shadow = None
+        try:
+            with open(ROOT + "/etc/passwd", encoding="utf-8") as f:
+                for line in f:
+                    fields = line.rstrip("\n").split(":")
+                    if fields[0] == name:
+                        uid = int(fields[2])
+            with open(ROOT + "/etc/shadow", encoding="utf-8") as f:
+                for line in f:
+                    fields = line.rstrip("\n").split(":")
+                    if fields[0] == name:
+                        shadow = fields[1]
+        except OSError:
+            return None
+        return None if uid is None else (uid, shadow or "")
+    import spwd  # Unix-only; only needed on the device
+
+    try:
+        entry = pwd.getpwnam(name)
+    except KeyError:
+        return None
+    shadow = spwd.getspnam(name).sp_pwdp
+    return entry.pw_uid, shadow
+
+
 def hash_pin(pin):
     if DRYRUN:
         return "$6$dryrun$" + "x" * 86
@@ -380,30 +413,59 @@ def configured_groups():
     return names
 
 
-def apply_setup(req):
+def reserve_user(req):
+    """First step of setup: check the name, then remember it before the
+    account is created. If power is lost after this, the next boot is back in
+    setup and the name is free to use again."""
     if os.path.exists(MARKER):
         raise SetupError("Setup has already been completed")
-    validate(req)
-    username = req["username"]
-    groups = configured_groups()
-
-    # A previous attempt that created a user but never finished: start clean.
+    username = req.get("username")
+    check_username(username)
     previous = read_state().get("created_user")
     if previous:
         remove_user(previous)
+    write_state({"created_user": username})
+
+
+def discard_user():
+    """Undo `reserve` (the account could not be created)."""
+    if os.path.exists(MARKER):
+        raise SetupError("Setup has already been completed")
+    previous = read_state().get("created_user")
+    if previous:
+        remove_user(previous)
+    try:
+        os.remove(STATE)
+    except OSError:
+        pass
+
+
+def apply_setup(req):
+    """Second step: AccountsService has created the account that `reserve`
+    named. Check it, set its password, PIN and groups, apply the system
+    settings and point greetd at it. Any failure removes that account again,
+    so a retry starts clean."""
+    if os.path.exists(MARKER):
+        raise SetupError("Setup has already been completed")
+    username = req.get("username")
+    if read_state().get("created_user") != username:
+        raise SetupError("The account has not been reserved for setup")
 
     with open(GREETD_CONFIG, encoding="utf-8") as f:
         greetd_backup = f.read()
-    created = False
     try:
-        useradd = [
-            "useradd", "--create-home", "--shell", "/bin/bash",
-            "--comment", req["full_name"].strip(),
-        ]
-        useradd += ["--groups", ",".join(groups)]
-        run(useradd + [username])
-        created = True
-        write_state({"created_user": username})
+        validate(req)
+        groups = configured_groups()
+        info = account_info(username)
+        if info is None:
+            raise SetupError("The account was not created")
+        uid, shadow = info
+        if uid < 1000:
+            raise SetupError("Refusing to set up a system account")
+        if shadow not in ("", "!", "!!", "*"):
+            raise SetupError("The account already has a password")
+
+        run(["usermod", "-aG", ",".join(groups), username])
         run(["chpasswd"], stdin="%s:%s\n" % (username, req["password"]))
         if req.get("pin"):
             write_pin(username, req["pin"])
@@ -413,10 +475,8 @@ def apply_setup(req):
         run(["localectl", "set-x11-keymap", req["keymap"]])
         point_greetd_at(username)
     except Exception:
-        if created:
-            remove_user(username)
-        with open(GREETD_CONFIG, "w", encoding="utf-8") as f:
-            f.write(greetd_backup)
+        remove_user(username)
+        atomic_write(GREETD_CONFIG, greetd_backup)
         try:
             os.remove(STATE)
         except OSError:
@@ -463,6 +523,12 @@ def handle(req):
         }
     if action == "check-username":
         check_username(req.get("username"))
+        return {}
+    if action == "reserve":
+        reserve_user(req)
+        return {}
+    if action == "discard":
+        discard_user()
         return {}
     if action == "apply":
         apply_setup(req)

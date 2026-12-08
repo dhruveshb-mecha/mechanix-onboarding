@@ -1,0 +1,16 @@
+// -*- mode: javascript -*-
+
+// Lets the first-boot setup account create the user it was asked to create,
+// with no password prompt. Only that one action, only for that one account,
+// and only from its local, active session (the setup screen).
+//
+// /usr/share/polkit-1/rules.d/50-mechanix-onboarding.rules
+
+polkit.addRule(function (action, subject) {
+    if (action.id !== "org.freedesktop.accounts.user-administration") {
+        return;
+    }
+    if (subject.user === "mechanix-setup" && subject.local && subject.active) {
+        return polkit.Result.YES;
+    }
+});

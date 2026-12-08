@@ -32,6 +32,12 @@ every later boot: marker exists → the socket and setup units are skipped,
 greetd starts mechanix-session as the new user as before.
 ```
 
+Account creation: the app asks the helper to reserve the name, then creates
+the account through AccountsService (`CreateUser`, administrator), then asks
+the helper to finish it (password, PIN, groups, settings). A polkit rule lets
+only the setup account make that one call. If anything fails after the account
+exists, the helper removes it again.
+
 | Part | Where | Runs as |
 |---|---|---|
 | Setup UI | `lib/` | `mechanix-setup` (no privileges) |
