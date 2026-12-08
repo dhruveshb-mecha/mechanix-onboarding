@@ -338,6 +338,24 @@ class HelperTest(unittest.TestCase):
             del self.h.username_taken
         self.assertFalse(reply["ok"])
 
+    def test_state_is_flushed_to_disk_before_it_is_renamed(self):
+        # A power cut must not leave the state file empty, or the setup
+        # account from an interrupted run is no longer recognised.
+        synced = []
+        real_fsync = os.fsync
+
+        def record(fd):
+            synced.append(fd)
+            return real_fsync(fd)
+
+        os.fsync = record
+        try:
+            self.h.write_state({"created_user": "ada"})
+        finally:
+            os.fsync = real_fsync
+        self.assertGreaterEqual(len(synced), 2)  # the file, then its directory
+        self.assertEqual(self.h.read_state(), {"created_user": "ada"})
+
     def test_finish_does_not_need_socket_condition_marker(self):
         # the marker is only written by finish, so the helper unit is never
         # blocked from serving the finish request itself
